@@ -1,0 +1,53 @@
+// Poka-yoke, layer 1: lint the factory itself. M0 covers the rules that
+// apply to factory.yaml; skill/MCP/plugin admission scans come in M1.
+import type { Config } from "./config";
+import { familyOf } from "./harness";
+
+export interface Finding {
+  id: string;
+  level: "error" | "warn";
+  message: string;
+}
+
+const SUBSCRIPTION_HARNESSES = new Set(["claude-code", "codex", "gemini-cli"]);
+const WEB_TOOLS = ["web-fetch", "web.search", "web.fetch"];
+
+export function lintConfig(cfg: Config): Finding[] {
+  const out: Finding[] = [];
+  const b = cfg.roles.builder, t = cfg.roles.tester;
+
+  if (b && t && familyOf(b.harness, b.model) === familyOf(t.harness, t.model)) {
+    out.push({ id: "PY010", level: "warn", message: `builder and tester share the model family "${familyOf(b.harness, b.model)}"; they will share blind spots. Use different families.` });
+  }
+  if (!(cfg.perRunUsd > 0) || !(cfg.perDayUsd > 0)) {
+    out.push({ id: "PY004", level: "error", message: "budgets.per_run_usd and budgets.per_day_usd must be positive; runs without a budget cap can loop forever." });
+  }
+  for (const [name, r] of Object.entries(cfg.roles)) {
+    const web = r.tools.some((x) => WEB_TOOLS.includes(x));
+    const writes = r.tools.includes("bay.full") || r.tools.some((x) => x.startsWith("repo.write"));
+    if (web && writes && (name === "builder" || name === "tester")) {
+      out.push({ id: "PY006", level: "error", message: `role "${name}" can read untrusted web content and write code: lethal trifecta. Remove the web tool or add a gate.` });
+    }
+    if (cfg.commercial && SUBSCRIPTION_HARNESSES.has(r.harness) && !r.model?.startsWith("api:")) {
+      out.push({ id: "PY015", level: "error", message: `role "${name}" uses ${r.harness} on a consumer subscription, but factory.commercial is true. Use API keys or an enterprise plan (D5).` });
+    }
+  }
+  const g4 = cfg.raw?.gates?.G4_external;
+  if (g4 && (g4.approve !== "human" || g4.always === false)) {
+    out.push({ id: "PY012", level: "error", message: "G4 (outbound: emails, posts, customer messages) must always require a human." });
+  }
+  // Drafting (growth::launch_kit) is fine; actually sending or publishing must pass G4.
+  const SENDS = /(::|\.)(send|publish|post)|outbound::/;
+  for (const r of cfg.reactions) {
+    if (SENDS.test(r.do ?? "") && !/G4/.test(r.do ?? "") && r.when !== "outbound.send") {
+      out.push({ id: "PY012", level: "error", message: `reaction "when ${r.when} → ${r.do}" sends outbound without G4.` });
+    }
+  }
+  if (cfg.driver === "local") {
+    out.push({ id: "PY016", level: "warn", message: 'runtime.driver is "local": agents edit a local clone on this machine with no sandbox. Use docker or apple-container for real work.' });
+  }
+  if (cfg.g2AutoBelow > 50) {
+    out.push({ id: "PY014", level: "warn", message: `G2 auto-merges below risk ${cfg.g2AutoBelow}; above 50 includes production and sensitive-path changes.` });
+  }
+  return out;
+}

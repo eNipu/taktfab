@@ -1,0 +1,189 @@
+# Taktfab — "your AI team, on takt."
+# Example factory-as-code config (illustrative, not yet implemented)
+# Lean feature names: jidoka = gates, andon = stop button, gemba = floor view, kaizen = night shift
+# One file describes the whole factory. The same file runs on a laptop or a swarm:
+# only `runtime`, `state` and `queue` change.
+
+factory:
+  name: my-startup
+  commercial: false          # true => subscription harness mode disabled; API keys / enterprise plans only
+  timezone: Europe/Berlin
+
+state:
+  store: sqlite://./.taktfab/ledger.db     # team: postgres://...
+queue:
+  driver: inproc                            # swarm: nats://nats:4222
+
+runtime:
+  driver: apple-container                   # docker-sandbox | microsandbox | firecracker | gvisor | kata | e2b
+  defaults:
+    cpu: 2
+    memory: 2Gi
+    timeout: 45m
+    network: egress-allowlist               # none | egress-allowlist | open
+    egress_allow: [router, forge, mirror]
+  mirror:
+    npm: verdaccio
+    pypi: devpi
+    min_package_age_days: 7                 # anti-slopsquatting
+  max_parallel_bays: 3
+
+# ---------- Switchboard ----------
+providers:
+  token_router:
+    engine: litellm                         # or bifrost
+    keys:                                   # resolved from your secret store, never committed
+      anthropic: ${secret:ANTHROPIC_API_KEY}
+      openai: ${secret:OPENAI_API_KEY}
+      google: ${secret:GEMINI_API_KEY}
+      openrouter: ${secret:OPENROUTER_API_KEY}
+  local:
+    - name: local-coder
+      endpoint: http://localhost:11434/v1   # Ollama / LM Studio / MLX / vLLM
+      models: [qwen3-coder, gpt-oss-20b]
+  harnesses:
+    - id: claude-code
+      transport: acp
+      auth: own-subscription                # login happens inside the bay; tokens never leave the vendor CLI
+    - id: codex
+      transport: acp
+      auth: own-subscription
+    - id: gemini-cli
+      transport: acp
+      auth: own-subscription
+    - id: opencode
+      transport: headless
+      auth: api-key-via-token-router
+    - id: pi
+      transport: headless
+      auth: local
+
+routing:
+  strategy: bandit                          # bandit | static | cheapest | best
+  objective: { quality: 1.0, cost: 0.3, latency: 0.1 }
+  order_of_spend: [subscription, local, api]  # quota arbitrage
+  rules:
+    - diversity: { roles: [builder, tester], require: different_model_family }
+    - residency: { repos: ["internal/*"], only: [local] }
+  shadow:
+    enabled: true                           # champion/challenger on Replay Bench
+    replay_last_n: 30
+
+budgets:
+  per_run_usd: 3
+  per_day_usd: 25
+  on_exceed: gate                           # gate | stop | downgrade
+
+# ---------- Team ----------
+roles:
+  architect:
+    models: { prefer: [frontier-reasoning] }
+    tools: [repo.read, web.search, diagram, memory.org, memory.project]
+    autonomy: L0
+  builder:
+    harness: claude-code                    # M0: fixed harness; M1: the ledger chooses
+    replicas: 2
+    models: { prefer: [ledger] }            # let the Fitness Ledger choose
+    tools: [bay.full, mirror, router]
+    autonomy: L2
+  tester:
+    harness: codex                          # different model family from the builder (PY010)
+    models: { prefer: [ledger] }
+    tools: [bay.full, playwright, coverage, mutation]
+    seals_acceptance_tests: true
+    autonomy: L2
+  security:
+    models: { prefer: [frontier-reasoning], triage: local-coder }
+    tools: [semgrep, gitleaks, osv-scanner, trivy, grype, syft, checkov]
+    can_block: true
+    autonomy: L1
+  commentator:
+    models: { prefer: [local-coder] }
+    tools: [repo.read, traces.read, docs.write]
+    autonomy: L2
+  ops:
+    models: { prefer: [mid-tier], logs: local-coder }
+    tools: [opentofu, kamal, runbooks.*, prod.read]
+    prod_write: runbooks_only
+    autonomy: { staging: L3, prod: L4_gated }
+  marketing:
+    tools: [cms.draft, postiz.draft, analytics.read]
+    autonomy: L1                            # drafts only; publishing goes through gate G4
+  sales:
+    tools: [crm.twenty, email.draft, calendar.read]
+    autonomy: L1
+  kaizen:                                   # Kaizen agent: continuous improvement
+    schedule: "0 2 * * *"                   # night shift
+    models: { prefer: [local-coder] }
+    tools: [memory.consolidate, skills.distill]
+    output: memory_pr
+
+# ---------- Memory ----------
+memory:
+  source_of_truth: git://./memory           # markdown + index, reviewable
+  indexes:
+    project: cognee
+    agent: mem0
+  provenance: required
+  untrusted_writes: review
+
+# ---------- Gates ----------
+gates:                                      # Jidoka: stop the line, call a human
+  G1_design:   { when: "role == architect", approve: human }
+  G2_merge:    { when: "risk < 30", approve: auto, else: human }
+  G3_prod:     { approve: human, canary: 5%, auto_rollback: slo_burn }
+  G4_external: { approve: human, always: true }
+  G_sec:       { when: "severity >= high", approve: human }
+  channels: [web, mobile_push, slack, telegram]
+
+# ---------- Patch Pilot ----------
+patch_pilot:
+  feeds: [osv, ghsa, nvd, cisa_kev]
+  poll: 15m
+  auto_approve: { kev: true, reachable: true, max_risk: 40 }
+  base_images: wolfi
+  emergency:                          # human ON the loop: act first, notify immediately, one-tap undo
+    enabled: true
+    environments: [staging, prod]
+    trigger:
+      any_of: [{ cvss_gte: 9.0 }, { kev: true }, { public_exploit: true }]
+      require: [in_deployed_sbom, reachable_or_internet_facing]
+    steps: [notify, mitigate, backup, patch, verify, rollout, report]
+    backup:
+      include: [database_snapshot, image_snapshot, config]
+      verify_restore: true             # restore into a scratch bay + smoke tests, or stop and page
+    mitigate: [waf_virtual_patch, disable_module, config_guard]
+    rollout: { canary: [5%, 25%, 100%], auto_rollback: slo_burn }
+    limits: { max_services_per_run: 3, cooldown_per_service: 1h }
+    notify: [mobile_push, slack, telegram]
+    page_on_failure: [phone_call, sms]
+    second_approver: false             # true = regulated teams: becomes a fast gate instead
+
+# ---------- Observability ----------
+observability:
+  otel_endpoint: http://localhost:4317
+  traces: phoenix                           # team: langfuse
+  logs: victorialogs
+  metrics: victoriametrics
+  bay_recording: [terminal, diffs, egress, browser]
+
+# ---------- Reactions (when <event> where <filter> → do <step>) ----------
+reactions:
+  - when: cve.matched
+    where: "cvss >= 9 and (kev or public_exploit) and reachable"
+    do: patch::emergency
+  - when: pr.ready
+    where: "risk < 30"
+    do: "merge::auto else jidoka::gate(G2)"
+  - when: feature.shipped
+    do: "growth::launch_kit + growth::follow_ups"
+  - when: outbound.send
+    do: "jidoka::gate(G4)"
+    locked: true
+  - when: run.read
+    where: "labels contains pii"
+    do: route::local_only
+    locked: true
+  - when: schedule.daily
+    where: "at 02:00"
+    do: "kaizen::consolidate + kaizen::replay_bench"

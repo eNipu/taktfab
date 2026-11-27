@@ -1,0 +1,443 @@
+// The Foreman: a deterministic state machine that drives one run through
+//   kit → bay → seal → build (+verify) → gate → merge
+// LLMs only do the work *inside* seal and build. Every transition is an
+// event in the ledger, so a run resumes exactly where it stopped.
+import { createBay, removeBay, type Bay } from "./bay";
+import type { Config } from "./config";
+import { familyOf, type Harness, type HarnessResult, makeHarness } from "./harness";
+import { compileSpine } from "./kitting";
+import type { Ledger, LedgerEvent } from "./ledger";
+import { git, gitOk, shortId, tail } from "./proc";
+import { riskScore } from "./risk";
+import { sanitizeUntrusted } from "./sanitize";
+import { checkSeal, listFiles, sealFiles, sealHash, type SealManifest } from "./seal";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+
+export interface TaskSpec {
+  goal: string;
+  repo: string;
+  testCmd: string;
+  testDir: string;
+  scope?: string[];
+  env?: "dev" | "staging" | "prod";
+  tester?: string;
+  builder?: string;
+}
+
+export const STEPS = ["kit", "bay", "seal", "build", "gate", "merge"] as const;
+export type Step = (typeof STEPS)[number];
+export type Status = "running" | "waiting" | "done" | "failed" | "stopped";
+
+export interface Gate {
+  id: string;
+  run: string;
+  kind: "G2" | "G-$";
+  status: "open" | "approved" | "rejected";
+  title: string;
+  risk?: number;
+  reasons?: string[];
+  by?: string;
+}
+
+export interface RunState {
+  id: string;
+  spec: TaskSpec;
+  base: string;
+  status: Status;
+  done: Partial<Record<Step, any>>;
+  current?: Step;
+  error?: string;
+  costUsd: number;
+  budgetUsd: number;
+  gates: Gate[];
+  warnings: string[];
+  createdAt: string;
+}
+
+type StepResult = Record<string, unknown> | "wait" | "stop";
+
+export interface ForemanDeps {
+  harness?: (role: "tester" | "builder", spec: TaskSpec) => Harness;
+}
+
+export class Foreman {
+  private bays = new Map<string, Bay>();
+  private active = new Set<string>();
+
+  constructor(public ledger: Ledger, public cfg: Config, private deps: ForemanDeps = {}) {}
+
+  // ---------- commands ----------
+
+  async start(input: TaskSpec): Promise<string> {
+    const top = await git(["rev-parse", "--show-toplevel"], input.repo);
+    if (top.code !== 0) throw new Error(`${input.repo} is not a git repository`);
+    const repo = top.stdout.trim();
+    const base = await gitOk(["rev-parse", "--abbrev-ref", "HEAD"], repo);
+    const clean = sanitizeUntrusted(input.goal);
+    const spec: TaskSpec = { ...input, repo, goal: clean.text, testDir: input.testDir.replace(/\/$/, "") };
+    const id = shortId("r");
+    this.ledger.append(id, "task.created", { spec, base, budgetUsd: this.cfg.perRunUsd });
+    if (clean.removed.length || clean.suspicious.length) {
+      this.ledger.append(id, "poka.warning", { id: "PY-SAN", message: `goal text sanitized: removed ${clean.removed.join(", ") || "nothing"}; suspicious patterns: ${clean.suspicious.length}` });
+    }
+    const t = this.harnessFor("tester", spec), b = this.harnessFor("builder", spec);
+    if (t.family === b.family) {
+      this.ledger.append(id, "poka.warning", { id: "PY010", message: `tester (${t.id}) and builder (${b.id}) share the model family "${t.family}"` });
+    }
+    return id;
+  }
+
+  async run(id: string): Promise<RunState> {
+    if (this.active.has(id)) return this.state(id);
+    this.active.add(id);
+    try {
+      for (;;) {
+        const s = this.state(id);
+        if (s.status !== "running") return s;
+        const next = STEPS.find((st) => !(st in s.done));
+        if (!next) {
+          this.ledger.append(id, "run.done", { costUsd: s.costUsd });
+          continue;
+        }
+        this.ledger.append(id, "step.started", { step: next });
+        let r: StepResult;
+        try {
+          r = await this.step(next, s);
+        } catch (e: any) {
+          this.ledger.append(id, "run.failed", { step: next, error: String(e?.message ?? e) });
+          continue;
+        }
+        if (r === "wait" || r === "stop") return this.state(id);
+        this.ledger.append(id, "step.done", { step: next, ...r });
+      }
+    } finally {
+      this.active.delete(id);
+    }
+  }
+
+  async approve(gateId: string, by = "human"): Promise<RunState> {
+    const g = this.findGate(gateId);
+    if (g.status !== "open") throw new Error(`gate ${gateId} is already ${g.status}`);
+    this.ledger.append(g.run, "gate.approved", { gate: gateId, by });
+    if (g.kind === "G-$") this.ledger.append(g.run, "budget.raised", { amountUsd: this.cfg.perRunUsd, by });
+    return this.run(g.run);
+  }
+
+  reject(gateId: string, by = "human", reason = ""): RunState {
+    const g = this.findGate(gateId);
+    if (g.status !== "open") throw new Error(`gate ${gateId} is already ${g.status}`);
+    this.ledger.append(g.run, "gate.rejected", { gate: gateId, by, reason });
+    this.ledger.append(g.run, "run.failed", { step: g.kind === "G2" ? "gate" : "build", error: `rejected at ${g.kind}${reason ? `: ${reason}` : ""}` });
+    return this.state(g.run);
+  }
+
+  /** Andon: stop one run, or the whole line when run is omitted. */
+  andon(run?: string, by = "human") {
+    this.ledger.append(run ?? "*", "andon.pulled", { by });
+  }
+
+  release(run?: string, by = "human") {
+    this.ledger.append(run ?? "*", "andon.released", { by });
+  }
+
+  // ---------- projections ----------
+
+  state(id: string): RunState {
+    const evs: LedgerEvent[] = [...this.ledger.events(id), ...this.ledger.events("*")].sort((a, b) => a.seq - b.seq);
+    const created = evs.find((e) => e.type === "task.created");
+    if (!created) throw new Error(`unknown run ${id}`);
+    const s: RunState = {
+      id, spec: created.data.spec, base: created.data.base, status: "running", done: {},
+      costUsd: 0, budgetUsd: created.data.budgetUsd, gates: [], warnings: [], createdAt: created.ts,
+    };
+    let terminal: "done" | "failed" | null = null;
+    let stopped = false;
+    for (const e of evs) {
+      if (e.seq < created.seq) continue;
+      const d = e.data;
+      switch (e.type) {
+        case "step.started": s.current = d.step; break;
+        case "step.done": { const { step, ...rest } = d; s.done[step as Step] = rest; break; }
+        case "harness.result": s.costUsd += Number(d.costUsd ?? 0); break;
+        case "poka.warning": s.warnings.push(`${d.id}: ${d.message}`); break;
+        case "gate.opened": s.gates.push({ id: d.gate, run: id, kind: d.kind, status: "open", title: d.title, risk: d.risk, reasons: d.reasons }); break;
+        case "gate.approved": case "gate.rejected": {
+          const g = s.gates.find((x) => x.id === d.gate);
+          if (g) { g.status = e.type === "gate.approved" ? "approved" : "rejected"; g.by = d.by; }
+          break;
+        }
+        case "budget.raised": s.budgetUsd += Number(d.amountUsd ?? 0); break;
+        case "run.failed": if (!terminal) { terminal = "failed"; s.error = d.error; } break;
+        case "run.done": if (!terminal) terminal = "done"; break;
+        case "andon.pulled": if (!terminal) stopped = true; break;
+        case "andon.released": stopped = false; break;
+      }
+    }
+    s.status = terminal ?? (stopped ? "stopped" : s.gates.some((g) => g.status === "open") ? "waiting" : "running");
+    return s;
+  }
+
+  runs(): RunState[] {
+    return this.ledger.runs().map((r) => this.state(r));
+  }
+
+  openGates(): Gate[] {
+    return this.runs().flatMap((r) => r.gates.filter((g) => g.status === "open"));
+  }
+
+  // ---------- steps ----------
+
+  private async step(step: Step, s: RunState): Promise<StepResult> {
+    switch (step) {
+      case "kit": return this.kit(s);
+      case "bay": return this.bayStep(s);
+      case "seal": return this.seal(s);
+      case "build": return this.build(s);
+      case "gate": return this.gate(s);
+      case "merge": return this.merge(s);
+    }
+  }
+
+  private kit(s: RunState): StepResult {
+    const scope = s.spec.scope?.length ? s.spec.scope : ["."];
+    const kit = compileSpine(s.spec.repo, scope);
+    const scoped = scope.some((p) => p !== ".");
+    const sparse = scoped ? [...new Set([...kit.sparse, s.spec.testDir])] : [];
+    return { spine: kit.spine, compiled: kit.compiled, tokens: kit.tokens, sparse };
+  }
+
+  private async bayStep(s: RunState): Promise<StepResult> {
+    const bay = await this.getBay(s);
+    if (!bay.isolated) this.ledger.append(s.id, "poka.warning", { id: "PY016", message: `bay ${bay.id} uses the local driver: no sandbox isolation` });
+    return { path: bay.workdir, branch: bay.branch, driver: bay.driver, isolated: bay.isolated };
+  }
+
+  private async seal(s: RunState): Promise<StepResult> {
+    const bay = await this.getBay(s);
+    const tester = this.harnessFor("tester", s.spec);
+    const prompt = testerPrompt(s);
+    const r = await this.runAgent(s, "tester", tester, prompt, bay.workdir, 1);
+    if (!r.ok) throw new Error(`tester failed: ${r.summary}`);
+
+    // The tester may only write tests. Revert anything else it touched.
+    const outside = (await changedPaths(bay.workdir)).filter((p) => !p.path.startsWith(`${s.spec.testDir}/`));
+    if (outside.length) {
+      for (const p of outside) {
+        if (p.untracked) rmSync(join(bay.workdir, p.path), { force: true, recursive: true });
+        else await gitOk(["checkout", "--", p.path], bay.workdir);
+      }
+      this.ledger.append(s.id, "poka.warning", { id: "PY017", message: `tester changed files outside ${s.spec.testDir}/ (reverted): ${outside.map((p) => p.path).join(", ")}` });
+    }
+    const files = listFiles(bay.workdir, s.spec.testDir);
+    if (!files.length) throw new Error(`tester wrote no tests in ${s.spec.testDir}/`);
+    const manifest = sealFiles(bay.workdir, files);
+    await gitOk(["add", "--", s.spec.testDir], bay.workdir);
+    if ((await git(["diff", "--cached", "--quiet"], bay.workdir)).code !== 0) {
+      await gitOk(["commit", "-m", `taktfab(tester): sealed acceptance tests for "${s.spec.goal.slice(0, 60)}"`], bay.workdir);
+    }
+    const seal = sealHash(manifest);
+    this.ledger.append(s.id, "seal.created", { files, seal });
+    return { files, seal, manifest };
+  }
+
+  private async build(s: RunState): Promise<StepResult> {
+    const bay = await this.getBay(s);
+    const builder = this.harnessFor("builder", s.spec);
+    const manifest = s.done.seal.manifest as SealManifest;
+    let notes = "";
+    const tries = this.cfg.retries + 1;
+    for (let attempt = 1; attempt <= tries; attempt++) {
+      const st = this.state(s.id);
+      if (st.status !== "running") return "stop";
+      if (st.costUsd >= st.budgetUsd) {
+        const open = st.gates.find((g) => g.kind === "G-$" && g.status === "open");
+        if (!open) this.openGate(s.id, "G-$", `Budget reached: $${st.costUsd.toFixed(2)} of $${st.budgetUsd.toFixed(2)}. Approve to add $${this.cfg.perRunUsd.toFixed(2)}.`);
+        return "wait";
+      }
+      const prompt = builderPrompt(s, notes);
+      const r = await this.runAgent(s, "builder", builder, prompt, bay.workdir, attempt);
+
+      const broken = checkSeal(bay.workdir, manifest);
+      if (broken.length) {
+        this.ledger.append(s.id, "seal.broken", { files: broken, attempt });
+        throw new Error(`seal broken: the builder changed sealed test files (${broken.join(", ")})`);
+      }
+      if (!r.ok) { notes = `The agent reported an error: ${r.summary}`; continue; }
+
+      const v = await bay.exec(s.spec.testCmd, this.cfg.timeoutSec * 1000);
+      const passed = v.code === 0;
+      this.ledger.append(s.id, "verify.result", { attempt, passed, code: v.code, ms: v.ms, output: tail(v.stdout + v.stderr, 1500) });
+      if (passed) {
+        await gitOk(["add", "-A"], bay.workdir);
+        let commit = "";
+        if ((await git(["diff", "--cached", "--quiet"], bay.workdir)).code !== 0) {
+          await gitOk(["commit", "-m", `taktfab(builder): ${s.spec.goal.slice(0, 72)}`], bay.workdir);
+          commit = await gitOk(["rev-parse", "HEAD"], bay.workdir);
+        }
+        return { attempts: attempt, commit };
+      }
+      notes = sanitizeUntrusted(tail(`${v.stdout}\n${v.stderr}`, 3000)).text;
+    }
+    throw new Error(`sealed tests still failing after ${tries} attempts`);
+  }
+
+  private async gate(s: RunState): Promise<StepResult> {
+    const existing = s.gates.find((g) => g.kind === "G2");
+    if (existing?.status === "approved") return { risk: existing.risk, approvedBy: existing.by };
+    if (existing?.status === "open") return "wait";
+    if (existing?.status === "rejected") throw new Error("rejected at G2");
+
+    const bay = await this.getBay(s);
+    const files = (await gitOk(["diff", "--name-only", `${s.base}...HEAD`], bay.workdir)).split("\n").filter(Boolean);
+    const risk = riskScore({
+      env: s.spec.env ?? "dev",
+      filesChanged: files,
+      newDependencies: await newDependencies(bay.workdir, s.base),
+      externalEffect: false,
+      testCoverageOfDiff: (s.done.seal?.files?.length ?? 0) > 0 ? 0.7 : 0.2,
+    });
+    const title = `Merge "${s.spec.goal.slice(0, 60)}" (${files.length} files, risk ${risk.score})`;
+    const gate = this.openGate(s.id, "G2", title, risk.score, risk.reasons);
+    if (risk.score < this.cfg.g2AutoBelow) {
+      this.ledger.append(s.id, "gate.approved", { gate, by: `policy (risk ${risk.score} < ${this.cfg.g2AutoBelow})` });
+      return { risk: risk.score, approvedBy: "policy", files };
+    }
+    return "wait";
+  }
+
+  private async merge(s: RunState): Promise<StepResult> {
+    const repo = s.spec.repo;
+    const cur = await gitOk(["rev-parse", "--abbrev-ref", "HEAD"], repo);
+    if (cur !== s.base) throw new Error(`cannot merge: ${repo} is on "${cur}", expected "${s.base}"`);
+    if ((await git(["diff", "--quiet", "HEAD"], repo)).code !== 0) throw new Error(`cannot merge: ${repo} has uncommitted changes`);
+    const branch = `taktfab/${s.id}`;
+    // Bring the run's branch home from the bay clone, then merge it.
+    const bayPath = this.bays.get(s.id)?.workdir ?? s.done.bay?.path;
+    if (bayPath && existsSync(bayPath)) await gitOk(["fetch", "--quiet", bayPath, `+${branch}:${branch}`], repo);
+    const m = await git(["merge", "--no-ff", "-m", `taktfab: ${s.spec.goal.slice(0, 72)} (${s.id})`, branch], repo);
+    if (m.code !== 0) {
+      await git(["merge", "--abort"], repo);
+      throw new Error(`merge conflict on ${branch}; the branch is kept for a human: ${tail(m.stdout + m.stderr, 400)}`);
+    }
+    const commit = await gitOk(["rev-parse", "HEAD"], repo);
+    const bay = this.bays.get(s.id);
+    if (bay) { await bay.destroy(); this.bays.delete(s.id); }
+    else if (s.done.bay?.path) removeBay(s.done.bay.path);
+    return { commit, branch };
+  }
+
+  // ---------- helpers ----------
+
+  private harnessFor(role: "tester" | "builder", spec: TaskSpec): Harness {
+    if (this.deps.harness) return this.deps.harness(role, spec);
+    const rc = this.cfg.roles[role];
+    return makeHarness(spec[role] ?? rc?.harness ?? (role === "tester" ? "codex" : "claude-code"), rc?.model);
+  }
+
+  private async getBay(s: RunState): Promise<Bay> {
+    const have = this.bays.get(s.id);
+    if (have) return have;
+    const bay = await createBay({
+      driver: this.cfg.driver, repo: s.spec.repo, stateDir: this.cfg.stateDir, runId: s.id, base: s.base,
+      sparse: s.done.kit?.sparse ?? [], image: this.cfg.image, network: this.cfg.network,
+    });
+    this.bays.set(s.id, bay);
+    return bay;
+  }
+
+  private openGate(run: string, kind: Gate["kind"], title: string, risk?: number, reasons?: string[]): string {
+    const gate = shortId(kind === "G2" ? "g2" : "gb");
+    this.ledger.append(run, "gate.opened", { gate, kind, title, risk, reasons });
+    return gate;
+  }
+
+  private findGate(gateId: string): Gate {
+    for (const r of this.runs()) {
+      const g = r.gates.find((x) => x.id === gateId);
+      if (g) return g;
+    }
+    throw new Error(`unknown gate ${gateId}`);
+  }
+
+  /** Run one agent in its bay, and fail the run if it wrote anywhere else (PY018). */
+  private async runAgent(s: RunState, role: string, h: Harness, prompt: string, workdir: string, attempt: number): Promise<HarnessResult> {
+    const before = new Set(await statusLines(s.spec.repo));
+    const r = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000 });
+    this.record(s.id, role, h, r, prompt.length, attempt);
+    const escaped = (await statusLines(s.spec.repo)).filter((l) => !before.has(l)).map((l) => l.slice(3));
+    if (escaped.length) {
+      this.ledger.append(s.id, "poka.violation", { id: "PY018", role, harness: h.id, files: escaped });
+      throw new Error(`bay escape: ${h.id} (${role}) changed files outside its bay, in ${s.spec.repo}: ${escaped.join(", ")}. They were left for you to review. If you edited the repo yourself during the run, start the task again.`);
+    }
+    return r;
+  }
+
+  private record(run: string, role: string, h: Harness, r: HarnessResult, promptChars: number, attempt: number) {
+    this.ledger.append(run, "harness.result", {
+      role, harness: h.id, family: h.family, attempt, ok: r.ok, summary: r.summary,
+      costUsd: r.costUsd, tokensIn: r.tokensIn, tokensOut: r.tokensOut, ms: r.ms,
+    });
+    this.ledger.append(run, "lineage", {
+      role, harness: h.id, destination: r.destination, bytesOut: promptChars,
+      tokensIn: r.tokensIn, tokensOut: r.tokensOut, labels: ["code"], policy: "allowed",
+    });
+  }
+}
+
+// ---------- prompts ----------
+
+function context(s: RunState): string {
+  const c = s.done.kit?.compiled;
+  return c ? `\n\nProject instructions (compiled from the AGENTS.md files on this path):\n${c}` : "";
+}
+
+export function testerPrompt(s: RunState): string {
+  return `You are the TESTER in a software factory. Write acceptance tests that define "done" for this goal, before anyone implements it.
+
+Goal: ${s.spec.goal}
+
+Rules:
+- Write test files ONLY inside \`${s.spec.testDir}/\`. Do not create or change any file outside it. Do not implement the feature.
+- The tests run with \`${s.spec.testCmd}\` and must fail until the feature exists.
+- Keep them small, deterministic and fast. Cover the main behaviour and one or two edge cases.
+- After the build starts, these files are sealed: nobody can change them.${context(s)}`;
+}
+
+export function builderPrompt(s: RunState, notes: string): string {
+  return `You are the BUILDER in a software factory.
+
+Goal: ${s.spec.goal}
+
+Make the sealed acceptance tests in \`${s.spec.testDir}/\` pass.
+- The files in \`${s.spec.testDir}/\` are SEALED. Changing, deleting or renaming any of them fails the run immediately.
+- Change only what the goal needs. Do not add dependencies unless the goal requires it.
+- Verification runs \`${s.spec.testCmd}\` in a sandbox after you finish.${notes ? `\n\nThe previous attempt failed verification. Output:\n\`\`\`\n${notes}\n\`\`\`` : ""}${context(s)}`;
+}
+
+// ---------- git helpers ----------
+
+async function statusLines(dir: string): Promise<string[]> {
+  const r = await git(["status", "--porcelain=v1", "-uall"], dir);
+  if (r.code !== 0) throw new Error(`git status failed in ${dir}: ${r.stderr.trim()}`);
+  return r.stdout.split("\n").filter(Boolean);
+}
+
+async function changedPaths(dir: string): Promise<Array<{ path: string; untracked: boolean }>> {
+  // Raw output: porcelain lines start with a status column that may be a space.
+  const r = await git(["status", "--porcelain=v1", "-uall"], dir);
+  if (r.code !== 0) throw new Error(`git status failed in ${dir}: ${r.stderr.trim()}`);
+  return r.stdout.split("\n").filter(Boolean).map((l) => ({ path: l.slice(3).replace(/^"|"$/g, ""), untracked: l.startsWith("??") }));
+}
+
+async function newDependencies(dir: string, base: string): Promise<number> {
+  const keys = (j: any) => new Set([...Object.keys(j?.dependencies ?? {}), ...Object.keys(j?.devDependencies ?? {})]);
+  const p = join(dir, "package.json");
+  if (!existsSync(p)) return 0;
+  let now: Set<string>;
+  try { now = keys(JSON.parse(readFileSync(p, "utf8"))); } catch { return 0; }
+  const old = await git(["show", `${base}:package.json`], dir);
+  let before = new Set<string>();
+  if (old.code === 0) { try { before = keys(JSON.parse(old.stdout)); } catch { /* ignore */ } }
+  return [...now].filter((k) => !before.has(k)).length;
+}

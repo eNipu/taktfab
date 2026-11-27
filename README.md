@@ -1,0 +1,203 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo-light.svg" alt="Taktfab" width="380">
+  </picture>
+</p>
+
+<p align="center"><b>Your AI team, on takt.</b><br>
+A vendor-neutral, human-gated software factory: coding agents from different vendors write the tests, write the code, check each other's work and stop for you when it matters.</p>
+
+<p align="center">
+  <a href="https://github.com/eNipu/taktfab/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/eNipu/taktfab/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/eNipu/taktfab?color=C93A10"></a>
+  <a href="https://github.com/eNipu/taktfab/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/eNipu/taktfab?color=141414&logo=github"></a>
+  <a href="https://github.com/eNipu/taktfab/network/members"><img alt="Forks" src="https://img.shields.io/github/forks/eNipu/taktfab?color=141414&logo=github"></a>
+  <a href="https://github.com/eNipu/taktfab/issues"><img alt="Issues" src="https://img.shields.io/github/issues/eNipu/taktfab?color=141414"></a>
+  <a href="https://github.com/eNipu/taktfab/commits/main"><img alt="Last commit" src="https://img.shields.io/github/last-commit/eNipu/taktfab?color=141414"></a>
+  <br>
+  <a href="https://bun.sh"><img alt="Bun" src="https://img.shields.io/badge/Bun-%E2%89%A5%201.2.21-141414?logo=bun"></a>
+  <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-141414?logo=typescript">
+  <a href="package.json"><img alt="Dependencies" src="https://img.shields.io/badge/dependencies-0-C93A10"></a>
+  <a href="#status-and-roadmap"><img alt="Status" src="https://img.shields.io/badge/status-M0%20alpha-C93A10"></a>
+</p>
+
+---
+
+## Why Taktfab
+
+AI coding agents are fast, but you can't leave them alone: they grade their own homework, quietly edit the tests, wander outside the task and burn budget. Taktfab runs them like a production line, borrowing the rules lean manufacturing uses to keep quality high without a person watching every station.
+
+- **Tests first, then sealed.** A tester agent writes the acceptance tests before any code exists. The tests are hash-sealed, and a builder that touches them fails the run.
+- **Different vendors check each other.** The tester and the builder come from different model families (Codex and Claude Code by default), so they don't share blind spots.
+- **Jidoka gates.** Every change gets a risk score. Low-risk changes merge on their own; risky ones (auth, payments, infra, new dependencies, production) stop and wait for you.
+- **Andon.** One command stops a single run or the whole line, and `resume` picks up exactly where it stopped.
+- **A ledger you can audit.** Every step, model call and decision is an event in a hash-chained SQLite ledger. Runs survive crashes, and `tfab ledger --verify` detects any edit to history.
+- **Least context, by construction.** Agents get only the `AGENTS.md` instructions on the path from the repo root to their task, and a sparse checkout of the folders they need.
+- **Agents stay in their bay.** Each run works in a throwaway clone of your repo, optionally inside Docker or an Apple `container` VM. If any agent writes into your real checkout, the run fails and names the files.
+- **Bring your own agents.** Claude Code, Codex and OpenCode (including local models through Ollama) plug in today, using your own logins. Zero runtime dependencies: just Bun.
+
+## See it run
+
+A real run on a small demo repo, with a DeepSeek tester (through OpenCode) and a Claude Code builder:
+
+```console
+$ tfab task "Make add() in src/math.js return the sum of two numbers" \
+    --test "bun test tests" --tests tests --scope src \
+    --tester opencode:opencode/deepseek-v4.1-flash-free
+run r-mwzfxlc6bd60 · driver local · ledger ~/demo/.taktfab/ledger.db
+→ kit
+→ bay
+  ! PY016: bay r-mwzfxlc6bd60 uses the local driver: no sandbox isolation
+→ seal
+  tester (opencode:opencode/deepseek-v4.1-flash-free) attempt 1: ok · $0.00 · 17s
+  sealed 1 test file(s) · f3086f95dd…
+→ build
+  builder (claude-code) attempt 1: ok · $0.13 · 17s
+  verify attempt 1: PASS (20 ms)
+→ gate
+  ⏸ G2 gate: Merge "Make add() in src/math.js return the sum of two numbers" (2 files, risk 4)
+  ✓ gate approved by policy (risk 4 < 30)
+→ merge
+✓ done
+```
+
+About 35 seconds and $0.13, end to end. The result is three commits on your branch: the sealed tests, the fix and a merge commit that names the run.
+
+## How a run works
+
+```mermaid
+flowchart LR
+    K["kit<br/><sub>compile the AGENTS.md spine</sub>"] --> B["bay<br/><sub>throwaway clone or sandbox</sub>"]
+    B --> S["seal<br/><sub>tester writes tests, hash-sealed</sub>"]
+    S --> D["build<br/><sub>builder implements, tests verify, retries</sub>"]
+    D --> G{"gate<br/><sub>risk score</sub>"}
+    G -- low risk --> M[merge]
+    G -- high risk --> H(["you approve or reject"]) --> M
+    D -. budget spent .-> X(["budget gate"])
+```
+
+Every arrow is an event in the ledger. A run can stop anywhere (Andon, a crash, a gate waiting for you) and resume from the last completed step.
+
+## Quickstart
+
+Requires [Bun](https://bun.sh) 1.2.21 or later and git. To run real agents you also need at least one of [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex) or [OpenCode](https://opencode.ai), signed in.
+
+```bash
+git clone https://github.com/eNipu/taktfab.git
+```
+
+```bash
+cd taktfab && bun install && bun test
+```
+
+Then, in any git repository you want to work on:
+
+```bash
+bun /path/to/taktfab/src/cli.ts init
+```
+
+```bash
+bun /path/to/taktfab/src/cli.ts doctor
+```
+
+```bash
+bun /path/to/taktfab/src/cli.ts task "Make add() return the sum" --test "bun test tests" --tests tests --scope src
+```
+
+```bash
+bun /path/to/taktfab/src/cli.ts up
+```
+
+`init` writes a `factory.yaml` and ignores `.taktfab/`. `doctor` shows which sandboxes, agents and local models are available. `up` opens a live cockpit at http://127.0.0.1:7070 with runs, open gates, an Andon button and the event feed.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `task "<goal>" --test <cmd> --tests <dir>` | Run one task through the line. Options: `--scope`, `--tester`, `--builder`, `--env`, `--repo` |
+| `status` | Runs, their step, cost and open gates |
+| `approve <gate>` / `reject <gate> [reason]` | Decide a gate |
+| `andon [run]` / `resume [run]` | Stop or resume one run, or the whole line |
+| `ledger [--run r] [--verify]` | Read the event log, or verify its hash chain |
+| `lint` | Check `factory.yaml` against the Poka-yoke rules |
+| `up [--port]` | Start the local cockpit |
+
+### Agents (harnesses)
+
+| Spec | What runs | Notes |
+|---|---|---|
+| `claude-code` | `claude -p … --permission-mode acceptEdits --allowedTools Read,Edit,Write,Glob,Grep` | Your Claude Code login; file edits only |
+| `codex` | `codex exec --sandbox workspace-write` | Your Codex login; Codex's own sandbox |
+| `opencode[:model]` | `opencode run --standalone -m <model>` | Any OpenCode model, e.g. `opencode:ollama/qwen3-coder:30b` for fully local |
+
+Override per task with `--tester` and `--builder`. If both come from the same model family, lint warns (PY010).
+
+### Safety rules (Poka-yoke)
+
+| Rule | Catches |
+|---|---|
+| PY004 | Missing budgets |
+| PY006 | An agent that can read the web *and* write code |
+| PY010 | Tester and builder from the same model family |
+| PY012 | Anything that sends email or publishes without a human gate |
+| PY014 | Auto-merge thresholds high enough to include production changes |
+| PY015 | Consumer subscriptions used in commercial mode |
+| PY016 | The unsandboxed `local` driver |
+| PY017 | A tester that writes outside the test folder (reverted) |
+| PY018 | Any agent that writes outside its bay (run fails) |
+
+## Status and roadmap
+
+**M0 (this release)** runs one task end to end: kit, bay, seal, build, gate and merge, with the ledger, Andon, the CLI and a local cockpit. It has 28 tests, including the whole loop with scripted agents, and has run with real agents.
+
+Known limits, by design for M0:
+
+- Agent CLIs run on the host inside the bay clone and rely on their own sandbox modes. Only test runs happen inside the Docker or Apple `container` bay. M1 moves agents into the bay image.
+- The Docker and Apple `container` drivers are implemented but not yet tested.
+- "Merge" is a local `git merge`; there are no hosted pull requests yet.
+- Only the per-run budget is enforced, not the daily one.
+- Failed runs keep their bay in `.taktfab/bays/` for inspection; there is no cleanup command yet.
+
+**Next:** agents inside sandboxes, a native harness, a token router across vendors, an MCP gateway, a fitness ledger that learns which agent wins which kind of task, per-agent memory, an emergency lane for critical CVEs, and the full Gemba floor view. See [BLUEPRINT.md](BLUEPRINT.md) and [docs/workstreams.md](docs/workstreams.md).
+
+## The vocabulary
+
+Taktfab names its parts after the lean manufacturing ideas they come from.
+
+| Term | Meaning in Taktfab |
+|---|---|
+| **Takt** | The steady pace of the line |
+| **Jidoka** | Gates that stop the line when quality is at risk |
+| **Andon** | The stop button, for one run or all of them |
+| **Kitting** | Preparing exactly the context a task needs, and nothing else |
+| **Poka-yoke** | Rules that make mistakes hard to make |
+| **Gemba** | The live view of the floor |
+| **Kaizen** | Continuous improvement, run as a night shift |
+
+## Documentation
+
+- [BLUEPRINT.md](BLUEPRINT.md): architecture, team roles, sandboxes, memory, observability and the business model
+- [docs/decisions.md](docs/decisions.md): the decision log
+- [docs/harnesses.md](docs/harnesses.md): pluggable agent harnesses
+- [docs/brain.md](docs/brain.md): planning, task splitting and budgeting
+- [docs/governance.md](docs/governance.md): gates, linting, sanitizing and reactions
+- [docs/workitems.md](docs/workitems.md): epics, requirements and ADRs
+- [factory.example.yaml](factory.example.yaml): the full factory-as-code configuration
+
+## Contributing
+
+Issues and pull requests are welcome. Run `bun test` before opening a pull request; the suite runs in a few seconds and needs no network or agent logins.
+
+## License
+
+Code: [Apache-2.0](LICENSE). The license covers the code, not the Taktfab name or logo.
+
+## Star history
+
+<a href="https://star-history.com/#eNipu/taktfab&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=eNipu/taktfab&type=Date&theme=dark">
+    <img alt="Star history chart" src="https://api.star-history.com/svg?repos=eNipu/taktfab&type=Date" width="600">
+  </picture>
+</a>

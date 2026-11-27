@@ -1,0 +1,230 @@
+#!/usr/bin/env bun
+// tfab — the Taktfab command line.
+import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { driverAvailable } from "./bay";
+import { type Config, type Driver, loadConfig } from "./config";
+import { Foreman, type RunState } from "./foreman";
+import { makeHarness } from "./harness";
+import { Ledger } from "./ledger";
+import { lintConfig } from "./lint";
+import { sh } from "./proc";
+import { serve } from "./server";
+
+const HELP = `tfab — your AI team, on takt (M0)
+
+Usage:
+  tfab init                         write factory.yaml and .taktfab/ here
+  tfab doctor                       check sandboxes, harnesses and local models
+  tfab lint                         Poka-yoke lint of factory.yaml
+  tfab task "<goal>" --test "<cmd>" --tests <dir> [--repo .] [--scope a,b]
+            [--tester codex] [--builder claude-code] [--env dev|staging|prod]
+                                    plan → seal tests → build → verify → gate → merge
+  tfab status [run]                 runs and open gates
+  tfab approve <gate> | reject <gate> [reason]
+  tfab andon [run] | resume [run]   stop / resume one run or the whole line
+  tfab ledger [--run r] [--verify]  the hash-chained event ledger
+  tfab up [--port 7070]             live cockpit on http://127.0.0.1:7070
+
+Global flags: --config <factory.yaml> --driver local|docker|apple-container`;
+
+function parse(argv: string[]) {
+  const pos: string[] = [];
+  const flags: Record<string, string | true> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a.startsWith("--")) {
+      const k = a.slice(2);
+      const v = argv[i + 1];
+      if (v !== undefined && !v.startsWith("--")) { flags[k] = v; i++; } else flags[k] = true;
+    } else pos.push(a);
+  }
+  return { pos, flags };
+}
+
+const C = {
+  dim: (s: string) => `\x1b[2m${s}\x1b[0m`,
+  bold: (s: string) => `\x1b[1m${s}\x1b[0m`,
+  sig: (s: string) => `\x1b[38;5;166m${s}\x1b[0m`,
+};
+
+function open(flags: Record<string, string | true>): { cfg: Config; ledger: Ledger; foreman: Foreman } {
+  const cfg = loadConfig(typeof flags.config === "string" ? flags.config : "factory.yaml");
+  if (typeof flags.driver === "string") cfg.driver = flags.driver as Driver;
+  const ledger = new Ledger(cfg.ledgerPath);
+  return { cfg, ledger, foreman: new Foreman(ledger, cfg) };
+}
+
+function printRun(r: RunState) {
+  const color = r.status === "done" ? C.bold : r.status === "running" ? (s: string) => s : C.sig;
+  console.log(`${C.bold(r.id)}  ${color(r.status)}${r.current ? C.dim(` · ${r.current}`) : ""}  ${r.spec.goal}`);
+  console.log(C.dim(`  cost $${r.costUsd.toFixed(2)} / $${r.budgetUsd.toFixed(2)} · steps done: ${Object.keys(r.done).join(", ") || "none"}`));
+  for (const w of r.warnings) console.log(C.sig(`  ! ${w}`));
+  if (r.error) console.log(C.sig(`  ✗ ${r.error}`));
+  for (const g of r.gates.filter((x) => x.status === "open")) {
+    console.log(C.sig(`  ⏸ ${g.kind} ${g.id}: ${g.title}`));
+    if (g.reasons?.length) console.log(C.dim(`    ${g.reasons.join(" · ")}`));
+    console.log(C.dim(`    tfab approve ${g.id}   |   tfab reject ${g.id} "reason"`));
+  }
+}
+
+function narrate(ledger: Ledger, run: () => string | undefined) {
+  return ledger.subscribe((e) => {
+    if (e.run !== run() && e.run !== "*") return;
+    const d = e.data;
+    const line: Record<string, string> = {
+      "step.started": `→ ${d.step}`,
+      "seal.created": `  sealed ${d.files?.length} test file(s) · ${String(d.seal).slice(0, 10)}…`,
+      "harness.result": `  ${d.role} (${d.harness}) attempt ${d.attempt}: ${d.ok ? "ok" : "error"} · $${Number(d.costUsd ?? 0).toFixed(2)} · ${Math.round(d.ms / 1000)}s`,
+      "verify.result": `  verify attempt ${d.attempt}: ${d.passed ? "PASS" : "fail"} (${d.ms} ms)`,
+      "seal.broken": C.sig(`  ✗ seal broken: ${d.files?.join(", ")}`),
+      "gate.opened": C.sig(`  ⏸ ${d.kind} gate: ${d.title}`),
+      "gate.approved": `  ✓ gate approved by ${d.by}`,
+      "poka.warning": C.sig(`  ! ${d.id}: ${d.message}`),
+      "poka.violation": C.sig(`  ✗ ${d.id}: ${d.harness} wrote outside its bay: ${(d.files ?? []).join(", ")}`),
+      "run.failed": C.sig(`✗ failed at ${d.step}: ${d.error}`),
+      "run.done": C.bold(`✓ done`),
+    };
+    if (line[e.type]) console.log(line[e.type]);
+  });
+}
+
+async function main() {
+  const { pos, flags } = parse(Bun.argv.slice(2));
+  const cmd = pos[0];
+  if (!cmd || cmd === "help" || flags.help) return console.log(HELP);
+
+  if (cmd === "init") {
+    const target = resolve("factory.yaml");
+    if (existsSync(target)) console.log(C.dim("factory.yaml already exists; leaving it alone."));
+    else {
+      const example = join(import.meta.dir, "..", "factory.example.yaml");
+      writeFileSync(target, existsSync(example) ? readFileSync(example, "utf8").replace("driver: apple-container", "driver: local") : "factory:\n  name: my-factory\nruntime:\n  driver: local\n");
+      console.log(`wrote ${target} (runtime.driver: local, switch to docker or apple-container for isolation)`);
+    }
+    if (existsSync(".git")) {
+      const gi = existsSync(".gitignore") ? readFileSync(".gitignore", "utf8") : "";
+      if (!gi.split("\n").includes(".taktfab/")) { appendFileSync(".gitignore", `${gi && !gi.endsWith("\n") ? "\n" : ""}.taktfab/\n`); console.log("added .taktfab/ to .gitignore"); }
+    }
+    return;
+  }
+
+  if (cmd === "doctor") {
+    const { cfg } = open(flags);
+    console.log(C.bold("Sandboxes"));
+    for (const d of ["local", "docker", "apple-container"] as Driver[]) {
+      const a = await driverAvailable(d);
+      console.log(`  ${a.ok ? "✓" : "○"} ${d.padEnd(16)} ${C.dim(a.detail)}${d === cfg.driver ? C.bold("  ← configured") : ""}`);
+    }
+    console.log(C.bold("Harnesses"));
+    for (const h of ["claude-code", "codex", "opencode"]) {
+      const ok = await makeHarness(h).available();
+      console.log(`  ${ok ? "✓" : "○"} ${h}`);
+    }
+    console.log(C.bold("Local models"));
+    try {
+      const r = await fetch("http://127.0.0.1:11434/api/tags", { signal: AbortSignal.timeout(1500) });
+      const j: any = await r.json();
+      console.log(`  ✓ ollama · ${(j.models ?? []).map((m: any) => m.name).join(", ") || "no models pulled"}`);
+    } catch { console.log(`  ○ ollama ${C.dim("not running (ollama serve)")}`); }
+    const git = await sh(["git", "--version"]);
+    console.log(C.bold("Tools"));
+    console.log(`  ${git.code === 0 ? "✓" : "○"} ${git.stdout.trim() || "git missing"}`);
+    console.log(`  ✓ bun ${Bun.version}`);
+    return;
+  }
+
+  if (cmd === "lint") {
+    const { cfg } = open(flags);
+    const f = lintConfig(cfg);
+    if (!f.length) return console.log("Poka-yoke: no findings.");
+    for (const x of f) console.log(`${x.level === "error" ? C.sig("error") : "warn "} ${x.id}  ${x.message}`);
+    if (f.some((x) => x.level === "error")) process.exitCode = 1;
+    return;
+  }
+
+  const { cfg, ledger, foreman } = open(flags);
+
+  if (cmd === "task") {
+    const goal = pos.slice(1).join(" ");
+    if (!goal || typeof flags.test !== "string" || typeof flags.tests !== "string") {
+      console.error('usage: tfab task "<goal>" --test "<command>" --tests <dir> [--repo .]');
+      process.exit(2);
+    }
+    const errors = lintConfig(cfg).filter((x) => x.level === "error");
+    if (errors.length) { for (const e of errors) console.error(C.sig(`${e.id} ${e.message}`)); process.exit(1); }
+    let id: string | undefined;
+    const stop = narrate(ledger, () => id);
+    id = await foreman.start({
+      goal, repo: resolve(typeof flags.repo === "string" ? flags.repo : "."),
+      testCmd: flags.test, testDir: flags.tests,
+      scope: typeof flags.scope === "string" ? flags.scope.split(",") : undefined,
+      env: (typeof flags.env === "string" ? flags.env : "dev") as any,
+      tester: typeof flags.tester === "string" ? flags.tester : undefined,
+      builder: typeof flags.builder === "string" ? flags.builder : undefined,
+    });
+    console.log(C.bold(`run ${id}`) + C.dim(` · driver ${cfg.driver} · ledger ${cfg.ledgerPath}`));
+    const s = await foreman.run(id);
+    stop();
+    console.log();
+    printRun(s);
+    if (s.status === "failed") process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === "status") {
+    const runs = pos[1] ? [foreman.state(pos[1])] : foreman.runs();
+    if (!runs.length) return console.log("No runs yet.");
+    for (const r of runs) printRun(r);
+    return;
+  }
+
+  if (cmd === "approve" || cmd === "reject") {
+    const gate = pos[1];
+    if (!gate) { console.error(`usage: tfab ${cmd} <gate>`); process.exit(2); }
+    if (cmd === "reject") return printRun(foreman.reject(gate, "cli", pos.slice(2).join(" ")));
+    let run: string | undefined;
+    const stop = narrate(ledger, () => run);
+    run = foreman.openGates().find((g) => g.id === gate)?.run;
+    const s = await foreman.approve(gate, "cli");
+    stop();
+    return printRun(s);
+  }
+
+  if (cmd === "andon") { foreman.andon(pos[1], "cli"); return console.log(C.sig(pos[1] ? `Andon pulled on ${pos[1]}.` : "Andon pulled: the whole line is stopped.")); }
+  if (cmd === "resume") {
+    foreman.release(pos[1], "cli");
+    const targets = pos[1] ? [foreman.state(pos[1])] : foreman.runs().filter((r) => r.status === "running");
+    for (const r of targets) printRun(await foreman.run(r.id));
+    return;
+  }
+
+  if (cmd === "ledger") {
+    if (flags.verify) {
+      const v = ledger.verify();
+      console.log(v.ok ? `audit chain verified · ${v.count} events` : C.sig(`audit chain BROKEN at event ${v.brokenAt}`));
+      if (!v.ok) process.exitCode = 1;
+      return;
+    }
+    for (const e of ledger.events(typeof flags.run === "string" ? flags.run : undefined)) {
+      console.log(`${C.dim(String(e.seq).padStart(4))} ${C.dim(e.ts.slice(11, 19))} ${e.run.padEnd(14)} ${e.type.padEnd(16)} ${C.dim(JSON.stringify(e.data).slice(0, 110))}`);
+    }
+    return;
+  }
+
+  if (cmd === "up") {
+    const port = Number(typeof flags.port === "string" ? flags.port : 7070);
+    for (const f of lintConfig(cfg)) console.log(`${f.level === "error" ? C.sig("error") : C.dim("warn ")} ${f.id} ${C.dim(f.message)}`);
+    const srv = serve(foreman, cfg, port);
+    console.log(`${C.bold("taktfab cockpit")} → http://${srv.hostname}:${srv.port}  ${C.dim(`(driver ${cfg.driver} · ledger ${cfg.ledgerPath})`)}`);
+    return;
+  }
+
+  console.error(`unknown command "${cmd}"\n\n${HELP}`);
+  process.exit(2);
+}
+
+main().catch((e) => {
+  console.error(C.sig(String(e?.message ?? e)));
+  process.exit(1);
+});

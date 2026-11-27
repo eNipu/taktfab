@@ -1,0 +1,38 @@
+{
+  "name": "taktfab",
+  "version": "0.0.1",
+  "description": "Your AI team, on takt. A vendor-neutral, human-gated AI software factory.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eNipu/taktfab.git"
+  },
+  "homepage": "https://github.com/eNipu/taktfab#readme",
+  "bugs": "https://github.com/eNipu/taktfab/issues",
+  "keywords": [
+    "ai",
+    "agents",
+    "coding-agents",
+    "software-factory",
+    "claude-code",
+    "codex",
+    "opencode",
+    "bun",
+    "lean",
+    "jidoka"
+  ],
+  "private": true,
+  "bin": {
+    "taktfab": "src/cli.ts",
+    "tfab": "src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "tfab": "bun src/cli.ts",
+    "up": "bun src/cli.ts up"
+  },
+  "engines": {
+    "bun": ">=1.2.21"
+  }
+}
