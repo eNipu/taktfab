@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { basename, dirname, join, relative } from "node:path";
 import { git, gitOk, shortId, tail } from "./proc";
 import { hasSecret } from "./guards";
+import { CogneeIndex } from "./cognee";
 import { Mem0Index, type MemoryIndex } from "./mem0";
 import { sanitizeUntrusted } from "./sanitize";
 
@@ -49,7 +50,7 @@ export interface MemoryConfig {
   /** "review": model-written memories become memory PRs. "allow": they land directly (never in org scope). */
   untrustedWrites: "review" | "allow";
   /** A semantic index mirrored from the git repo, such as a Mem0 server. */
-  index?: { kind: "mem0"; url: string; apiKey?: string };
+  index?: { kind: "mem0" | "cognee"; url: string; apiKey?: string; user?: string; password?: string };
 }
 
 export interface Written { id: string; path: string; pending: boolean; duplicateOf?: string; why?: string; indexError?: string }
@@ -102,7 +103,11 @@ export class Cortex {
   /** The last index failure, for the caller to report. */
   indexError?: string;
   constructor(public cfg: MemoryConfig, index?: MemoryIndex | null) {
-    this.index = index !== undefined ? index : cfg.index?.kind === "mem0" ? new Mem0Index(cfg.index.url, cfg.index.apiKey) : null;
+    const ix = cfg.index;
+    this.index = index !== undefined ? index
+      : ix?.kind === "mem0" ? new Mem0Index(ix.url, ix.apiKey)
+      : ix?.kind === "cognee" ? new CogneeIndex(ix.url, { apiKey: ix.apiKey, user: ix.user, password: ix.password })
+      : null;
   }
 
   private async mirror(fn: (ix: MemoryIndex) => Promise<unknown>): Promise<string | undefined> {

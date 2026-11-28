@@ -177,10 +177,17 @@ function memoryConfig(raw: any, baseDir: string, stateDir: string): MemoryConfig
     dir: src ? resolve(baseDir, src) : resolve(stateDir, "memory"),
     budgetTokens: Number(m.budget_tokens ?? 1200),
     untrustedWrites: m.untrusted_writes === "allow" ? "allow" : "review",
-    ...(m.index?.kind === "mem0" || m.indexes?.agent === "mem0" && m.mem0?.url
-      ? { index: { kind: "mem0" as const, url: String(m.index?.url ?? m.mem0?.url ?? "http://127.0.0.1:8888"), apiKey: m.index?.api_key ?? m.mem0?.api_key } }
-      : {}),
+    ...memoryIndex(m),
   };
+}
+
+/** memory.index: { kind: cognee | mem0, url, api_key | user + password }. */
+function memoryIndex(m: any): { index?: MemoryConfig["index"] } {
+  const kind = m.index?.kind ?? (m.indexes?.agent === "mem0" && m.mem0?.url ? "mem0" : undefined);
+  if (kind !== "mem0" && kind !== "cognee") return {};
+  const url = String(m.index?.url ?? m.mem0?.url ?? (kind === "cognee" ? "http://127.0.0.1:8000" : "http://127.0.0.1:8888"));
+  const secret = (v: unknown) => (typeof v === "string" && v.startsWith("env:") ? process.env[v.slice(4)] : v === undefined ? undefined : String(v));
+  return { index: { kind, url, apiKey: secret(m.index?.api_key ?? m.mem0?.api_key), user: m.index?.user, password: secret(m.index?.password) } };
 }
 
 function parseDuration(s: string | number): number {

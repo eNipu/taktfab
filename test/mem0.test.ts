@@ -85,10 +85,10 @@ describe("Mem0 as Cortex's index", () => {
     } finally { failing = false; }
   });
 
-  test("config: memory.index, or indexes.agent: mem0 with a url; the example stays git-only", () => {
-    expect(normalize({ memory: { index: { kind: "mem0", url: "http://127.0.0.1:8888" } } }, tmp()).memory.index).toEqual({ kind: "mem0", url: "http://127.0.0.1:8888", apiKey: undefined });
+  test("config: memory.index, or indexes.agent: mem0 with a url; the example picks Cognee", () => {
+    expect(normalize({ memory: { index: { kind: "mem0", url: "http://127.0.0.1:8888" } } }, tmp()).memory.index).toMatchObject({ kind: "mem0", url: "http://127.0.0.1:8888" });
     expect(normalize({ memory: { indexes: { agent: "mem0" }, mem0: { url: "http://m:1" } } }, tmp()).memory.index?.url).toBe("http://m:1");
-    expect(loadConfig(new URL("../factory.example.yaml", import.meta.url).pathname).memory.index).toBeUndefined();
+    expect(loadConfig(new URL("../factory.example.yaml", import.meta.url).pathname).memory.index).toMatchObject({ kind: "cognee", url: "http://127.0.0.1:8000" });
     expect(new Mem0Index("x").name).toBe("mem0");
   });
 });

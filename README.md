@@ -251,14 +251,21 @@ tfab memory pending
 tfab memory search rounding --repo .
 ```
 
-#### Mem0 as the index
+#### The index: Cognee, or Mem0
 
-Set `memory.index: { kind: mem0, url: http://127.0.0.1:8888 }` to have a self-hosted Mem0 server search memories by meaning instead of keywords. Git stays the source of truth; Mem0 holds a copy:
+Git stays the source of truth. An index searches the memories by meaning instead of keywords. The example config picks **Cognee**:
 
-- Each scope is its own namespace (`taktfab:agent:<role>`, `taktfab:project:<key>`, `taktfab:org`), so a role's memories never come back for another role.
-- Memories are stored as written (`infer: false`): Mem0 does not rewrite them.
-- Recall uses Mem0's scores for relevance, then recency, trust and the budget as before.
-- If Mem0 is down, the memory is still saved in git and recall falls back to keywords, with a PY021 warning. `tfab memory reindex` rebuilds Mem0 from the git repo.
+```yaml
+memory:
+  index: { kind: cognee, url: http://127.0.0.1:8000 }   # or kind: mem0, url: http://127.0.0.1:8888
+```
+
+- Each scope is its own dataset (Cognee) or namespace (Mem0): `taktfab-agent-<role>`, `taktfab-project-<key>`, `taktfab-org`. A role's memories never come back for another role.
+- Cognee gets each memory as a file named `<id>.md`, then builds its graph (`cognify`) in the background, so a write never waits on it. Recall uses Cognee's `CHUNKS` search, ranked, for relevance, then recency, trust and the budget as before. Mem0 stores memories as written (`infer: false`).
+- Authentication: `api_key`, or `user` and `password`. Either can be `env:NAME`. A single-user local Cognee server (`ENABLE_BACKEND_ACCESS_CONTROL=false`) needs neither.
+- If the index is down, the memory is still saved in git and recall falls back to keywords, with a PY021 warning. `tfab memory reindex` rebuilds the index from the git repo.
+
+To run Cognee locally on Ollama: `pip install "cognee[ollama]"`, set `LLM_PROVIDER=ollama`, `LLM_MODEL`, `LLM_ENDPOINT=http://localhost:11434`, `EMBEDDING_PROVIDER=ollama`, `EMBEDDING_MODEL=nomic-embed-text`, `EMBEDDING_ENDPOINT=http://localhost:11434/api/embed`, `EMBEDDING_DIMENSIONS=768` and `ENABLE_BACKEND_ACCESS_CONTROL=false`, then `uvicorn cognee.api.client:app --port 8000`.
 
 ### Commentator
 
@@ -327,13 +334,13 @@ Upstream tools appear as `<server>__<tool>`. Each call is recorded as `mcp.call`
 
 All of M1 is built. Three pieces have only been tested against stand-ins, because using them for real needs a person to install or sign in:
 
-- **Mem0**: tested against a fake Mem0 server. A real one needs a Mem0 server installed (Python).
+- **The memory index**: Cognee (the example's choice) and Mem0 are tested against fake servers that follow their REST APIs. A real one needs the server installed (Python). Until it runs, recall falls back to keywords with a warning.
 - **Claude Code over ACP** (`claude-acp`): tested against a fake ACP agent. It needs `npm install -g @agentclientprotocol/claude-agent-acp`.
 - **Agents in containers**: an ACP agent ran in a real container in the tests. For real agents, build `taktfab/agents:local` from `docker/agents.Dockerfile` (it downloads the CLIs) and mount each CLI's signed-in folder.
 
 Codex and Gemini over ACP need `codex login` and a first `gemini` sign-in before they can do real work.
 
-Cognee and the Kaizen night shift are M2. There are 156 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
+Cognee and the Kaizen night shift are M2. There are 162 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 

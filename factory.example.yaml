@@ -140,9 +140,10 @@ roles:
 memory:
   source_of_truth: git://./memory           # its own git repo: one Markdown file per memory
   budget_tokens: 1200                       # memories per agent prompt, by relevance × recency × trust
-  indexes:                                  # M1 indexes the files itself; these backends come later
-    project: cognee
-    agent: mem0
+  index:                                    # Cognee searches the memories by meaning; git stays the source of truth
+    kind: cognee                            # cognee | mem0; without an index, keywords (BM25)
+    url: http://127.0.0.1:8000              # uvicorn cognee.api.client:app --port 8000
+    # api_key: env:COGNEE_API_KEY           # or user + password: env:COGNEE_PASSWORD; none for a single-user server
   provenance: required
   untrusted_writes: review                  # model-written memories become memory PRs (tfab memory pending)
 
