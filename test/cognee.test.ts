@@ -36,13 +36,15 @@ const srv = Bun.serve({ port: 0, async fetch(req) {
     const b: any = await req.json();
     if (b.search_type !== "CHUNKS") return new Response("expected CHUNKS", { status: 400 });
     const words = Object.entries(SYN).filter(([k]) => b.query.toLowerCase().includes(k)).flatMap(([, v]) => v);
-    const per = ds.filter((d) => b.datasets.includes(d.name)).map((d) => ({
-      dataset_name: d.name, dataset_id: d.id,
-      search_result: d.data.map((x) => ({ id: `chunk-${x.id}`, text: x.text, chunk_index: 0, hit: words.some((w) => x.text.toLowerCase().includes(w)) }))
-        .sort((a, c) => Number(c.hit) - Number(a.hit)),
-    }));
-    const flat = per.flatMap((r) => r.search_result).sort((a, c) => Number(c.hit) - Number(a.hit));
-    return Response.json(wrapped ? per.map((r) => ({ ...r, search_result: r.search_result })) : flat);
+    const chunk = (x: { id: string; text: string }) => {
+      const hit = words.some((w) => x.text.toLowerCase().includes(w));
+      return { id: `chunk-${x.id}`, text: x.text, chunk_index: 0, document_id: x.id, document_name: x.text.slice(1, 15), score: hit ? 0.3 : 0.7 };
+    };
+    const byScore = (a: any, c: any) => a.score - c.score;
+    const per = ds.filter((d) => b.datasets.includes(d.name)).map((d) => ({ dataset_name: d.name, dataset_id: d.id, search_result: d.data.map(chunk).sort(byScore) }));
+    // Like cognee without access control: one store, and `datasets` is ignored.
+    const flat = ds.flatMap((d) => d.data.map(chunk)).sort(byScore);
+    return Response.json(wrapped ? per : flat);
   }
   return new Response("not found", { status: 404 });
 } });
@@ -64,7 +66,7 @@ describe("Cognee as Cortex's index", () => {
     const c = cortex();
     const a = await c.remember(human("Prices are stored in integer cents."));
     await c.remember(human("Docs use British spelling."));
-    await c.remember(human("Testers prefer table tests.", { scope: "agent", role: "tester", project: undefined }));
+    const theirs = await c.remember(human("Testers check prices in cents.", { scope: "agent", role: "tester", project: undefined }));
     expect(ds.map((d) => [d.name, d.data.map((x) => x.name)])).toEqual([["taktfab-project-p-1", [a.id, expect.any(String)]], ["taktfab-agent-tester", [expect.any(String)]]]);
     expect(ds[0]!.data[0]!.text).toBe(`[${a.id}] Prices are stored in integer cents.`);
     expect(cognified).toEqual([["taktfab-project-p-1"], ["taktfab-project-p-1"], ["taktfab-agent-tester"]]);
@@ -74,7 +76,8 @@ describe("Cognee as Cortex's index", () => {
       expect([...rel.keys()][0]).toBe(a.id);
       const r = c.recall({ query: "handle money rounding", role: "builder", project: "p-1", relevance: rel });
       expect(r.memories[0]!.text).toBe("Prices are stored in integer cents.");
-      expect(r.memories.map((m) => m.text)).not.toContain("Testers prefer table tests.");
+      expect(rel.has(theirs.id)).toBe(false); // the tester's memory matches too, but is not the builder's
+      expect(rel.get(a.id)).toBeCloseTo(0.7);
     }
   });
 
@@ -121,4 +124,41 @@ describe("Cognee as Cortex's index", () => {
     expect(normalize({ memory: { index: { kind: "cognee", user: "a@b", password: "env:TF_TEST_COGNEE" } } }, tmp()).memory.index)
       .toEqual({ kind: "cognee", url: "http://127.0.0.1:8000", apiKey: undefined, user: "a@b", password: "s3cret" });
   });
+});
+
+// A real Cognee server: TF_COGNEE_URL=http://127.0.0.1:8010 bun test test/cognee.test.ts
+const REAL = process.env.TF_COGNEE_URL;
+describe("real Cognee (TF_COGNEE_URL=<url>)", () => {
+  test.skipIf(!REAL)("remember, recall by meaning, forget, reindex", async () => {
+    const project = `real-${Date.now().toString(36)}`;
+    const c = new Cortex({ enabled: true, dir: join(tmp("tf-cg-real-"), "memory"), budgetTokens: 1200, untrustedWrites: "review",
+      index: { kind: "cognee", url: REAL!, apiKey: process.env.TF_COGNEE_KEY } });
+    const p = (text: string) => ({ ...human(text), project });
+    const money = await c.remember(p("Prices are stored in integer cents, never floating point dollars."));
+    const brit = await c.remember(p("Documentation uses British spelling such as colour and organise."));
+    const other = await c.remember({ ...p("The tester role prefers table-driven tests."), scope: "agent", role: "tester", project: undefined });
+    for (const w of [money, brit, other]) expect(w.indexError).toBeUndefined();
+    // cognify chunks and embeds in the background; wait until chunk search answers.
+    let rel = new Map<string, number>();
+    for (let i = 0; i < 60 && !rel.has(money.id); i++) {
+      rel = (await c.indexScores("how should currency amounts be represented?", "builder", project)) ?? rel;
+      if (!rel.has(money.id)) await Bun.sleep(2000);
+    }
+    expect([...rel.keys()][0]).toBe(money.id);
+    expect(rel.has(other.id)).toBe(false); // another role's memory never comes back
+    await c.forget(brit.id);
+    expect((await c.indexScores("spelling of colour", "builder", project))!.has(brit.id)).toBe(false);
+    expect(await c.reindex()).toBe(2);
+    let after = new Map<string, number>();
+    for (let i = 0; i < 60 && !after.has(money.id); i++) {
+      after = (await c.indexScores("currency amounts", "builder", project)) ?? after;
+      if (!after.has(money.id)) await Bun.sleep(2000);
+    }
+    expect([...after.keys()][0]).toBe(money.id);
+    expect(after.has(brit.id)).toBe(false);
+    // Leave the server as it was: drop this run's datasets.
+    const headers: Record<string, string> = process.env.TF_COGNEE_KEY ? { "X-Api-Key": process.env.TF_COGNEE_KEY } : {};
+    const all: any[] = await (await fetch(`${REAL}/api/v1/datasets`, { headers })).json();
+    for (const d of all) if (d.name === datasetName({ scope: "project", project }) || d.name === "taktfab-agent-tester") await fetch(`${REAL}/api/v1/datasets/${d.id}`, { method: "DELETE", headers });
+  }, 600_000);
 });

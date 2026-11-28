@@ -10,9 +10,16 @@
 // One dataset per namespace (taktfab-agent-<role>, taktfab-project-<key>,
 // taktfab-org), so a role's memories never come back for another role. Each
 // memory is uploaded as `<id>.md` whose text starts with `[<id>]`, which is
-// how search results map back to memories. CHUNKS search returns no score,
-// so rank stands in for relevance. cognify (the graph, built by an LLM) runs
-// in the background after each write, so a write never waits on it.
+// how search results map back to memories. cognify runs in the background
+// after each write: it chunks and embeds first (enough for CHUNKS search),
+// then has an LLM build the graph.
+//
+// Without access control (ENABLE_BACKEND_ACCESS_CONTROL=false) Cognee keeps
+// one store and its search ignores `datasets`, so results are kept only when
+// their document_id is an item of a dataset this role may see. With access
+// control, results come per dataset, already separated. A chunk's `score` is
+// a distance (lower is closer); 1 - distance is the relevance, and rank
+// stands in when a result has no score.
 import type { Memory } from "./memory";
 import { type MemoryIndex, namespace } from "./mem0";
 
@@ -27,7 +34,7 @@ export class CogneeIndex implements MemoryIndex {
   private token?: string;
   private ids = new Map<string, string>(); // dataset name → id
 
-  constructor(private url: string, private auth: CogneeAuth = {}, private timeoutMs = 20_000) {}
+  constructor(private url: string, private auth: CogneeAuth = {}, private timeoutMs = 60_000) {} // a local server building its graph answers slowly
 
   private async headers(): Promise<Record<string, string>> {
     if (this.auth.apiKey) return { "X-Api-Key": this.auth.apiKey };
@@ -105,18 +112,28 @@ export class CogneeIndex implements MemoryIndex {
   async search(query: string, q: { role?: string; project?: string }, k = 20) {
     const wanted = [datasetName({ scope: "org" }), ...(q.project ? [datasetName({ scope: "project", project: q.project })] : []),
       ...(q.role ? [datasetName({ scope: "agent", role: q.role })] : [])];
-    const datasets = [];
-    for (const n of wanted) if (await this.datasetId(n)) datasets.push(n);
+    const datasets: string[] = [], items = new Set<string>();
+    for (const n of wanted) {
+      const ds = await this.datasetId(n);
+      if (!ds) continue;
+      datasets.push(n);
+      for (const x of await this.items(ds)) items.add(String(x.id));
+    }
     const out = new Map<string, number>();
     if (!datasets.length) return out;
-    const j = await this.call("POST", "/api/v1/search", { query, search_type: "CHUNKS", datasets, top_k: k });
-    // With access control the results come per dataset; without it, as one list.
-    const chunks: any[] = (Array.isArray(j) ? j : []).flatMap((r: any) => (Array.isArray(r?.search_result) ? r.search_result : [r]));
+    // Other datasets' chunks can crowd the top of an unfiltered search, so ask for more than k.
+    const j = await this.call("POST", "/api/v1/search", { query, search_type: "CHUNKS", datasets, top_k: Math.min(k * 5, 200) });
+    const list: any[] = Array.isArray(j) ? j : [];
+    const chunks = list.flatMap((r: any) => Array.isArray(r?.search_result)
+      ? (datasets.includes(String(r.dataset_name)) ? r.search_result : []) // per dataset, with access control
+      : (items.has(String(r?.document_id)) ? [r] : [])); // one store: keep only this role's datasets
     chunks.forEach((c, i) => {
       const id = ID.exec(String(c?.text ?? ""))?.[1];
-      if (id && !out.has(id)) out.set(id, 1 - i / Math.max(chunks.length, 1));
+      if (!id || out.has(id)) return;
+      const d = Number(c?.score);
+      out.set(id, Number.isFinite(d) ? Math.max(0, Math.min(1, 1 - d)) : 1 - i / Math.max(chunks.length, 1));
     });
-    return out;
+    return new Map([...out].sort((a, b) => b[1] - a[1]).slice(0, k));
   }
 
   async rebuild(all: Memory[]) {

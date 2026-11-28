@@ -261,11 +261,12 @@ memory:
 ```
 
 - Each scope is its own dataset (Cognee) or namespace (Mem0): `taktfab-agent-<role>`, `taktfab-project-<key>`, `taktfab-org`. A role's memories never come back for another role.
-- Cognee gets each memory as a file named `<id>.md`, then builds its graph (`cognify`) in the background, so a write never waits on it. Recall uses Cognee's `CHUNKS` search, ranked, for relevance, then recency, trust and the budget as before. Mem0 stores memories as written (`infer: false`).
+- Cognee gets each memory as a file named `<id>.md`, then chunks, embeds and builds its graph (`cognify`) in the background, so a write never waits on it. Recall uses Cognee's `CHUNKS` search (1 − distance is the relevance), then recency, trust and the budget as before.
+- Without access control, Cognee keeps one store and its search ignores which datasets were asked for. Taktfab keeps only results from items in the datasets the role may see. Mem0 stores memories as written (`infer: false`).
 - Authentication: `api_key`, or `user` and `password`. Either can be `env:NAME`. A single-user local Cognee server (`ENABLE_BACKEND_ACCESS_CONTROL=false`) needs neither.
 - If the index is down, the memory is still saved in git and recall falls back to keywords, with a PY021 warning. `tfab memory reindex` rebuilds the index from the git repo.
 
-To run Cognee locally on Ollama: `pip install "cognee[ollama]"`, set `LLM_PROVIDER=ollama`, `LLM_MODEL`, `LLM_ENDPOINT=http://localhost:11434`, `EMBEDDING_PROVIDER=ollama`, `EMBEDDING_MODEL=nomic-embed-text`, `EMBEDDING_ENDPOINT=http://localhost:11434/api/embed`, `EMBEDDING_DIMENSIONS=768` and `ENABLE_BACKEND_ACCESS_CONTROL=false`, then `uvicorn cognee.api.client:app --port 8000`.
+To run Cognee locally on Ollama: `pip install "cognee[ollama]"`, set `LLM_PROVIDER=ollama`, `LLM_MODEL`, `LLM_ENDPOINT=http://localhost:11434`, `EMBEDDING_PROVIDER=ollama`, `EMBEDDING_MODEL=nomic-embed-text`, `EMBEDDING_ENDPOINT=http://localhost:11434/api/embed`, `EMBEDDING_DIMENSIONS=768`, `ENABLE_BACKEND_ACCESS_CONTROL=false`, `REQUIRE_AUTHENTICATION=false`, and for a thinking model such as gemma4 `LLM_ARGS='{"reasoning_effort":"none"}'` (with thinking on, each graph build takes minutes and the server stops answering meanwhile), then `uvicorn cognee.api.client:app --port 8000`. `LLM_ENDPOINT` has no `/v1`: Cognee calls Ollama through litellm, which adds the path itself. If something else already uses port 8000, pick another port and change `url` to match.
 
 ### Commentator
 
@@ -332,15 +333,14 @@ Upstream tools appear as `<server>__<tool>`. Each call is recorded as `mcp.call`
 - Runtime guards: a tool policy, secret redaction in the ledger, and scope checks.
 - The MCP gateway: admission scan, pins, per-role servers, and every call in the ledger.
 
-All of M1 is built. Three pieces have only been tested against stand-ins, because using them for real needs a person to install or sign in:
+All of M1 is built. **The memory index** ran against a real Cognee 1.6.11 server on Ollama (gemma4:26b, nomic-embed-text): write, recall by meaning, forget and reindex, with each role kept to its own datasets (`TF_COGNEE_URL=<url> bun test test/cognee.test.ts`). Mem0 is tested only against a fake server. Two pieces have only been tested against stand-ins, because using them for real needs a person to install or sign in:
 
-- **The memory index**: Cognee (the example's choice) and Mem0 are tested against fake servers that follow their REST APIs. A real one needs the server installed (Python). Until it runs, recall falls back to keywords with a warning.
 - **Claude Code over ACP** (`claude-acp`): tested against a fake ACP agent. It needs `npm install -g @agentclientprotocol/claude-agent-acp`.
 - **Agents in containers**: an ACP agent ran in a real container in the tests. For real agents, build `taktfab/agents:local` from `docker/agents.Dockerfile` (it downloads the CLIs) and mount each CLI's signed-in folder.
 
 Codex and Gemini over ACP need `codex login` and a first `gemini` sign-in before they can do real work.
 
-Cognee and the Kaizen night shift are M2. There are 162 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
+The Cognee project graph and the Kaizen night shift are M2. There are 163 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`, and the real Cognee one only with `TF_COGNEE_URL=<url>`.
 
 Known limits:
 
