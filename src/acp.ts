@@ -32,8 +32,8 @@ export interface AcpAgent {
 
 export const ACP_AGENTS: Record<string, AcpAgent> = {
   "gemini-cli": {
-    // Only a server by this made-up name may load: none of your own MCP servers reach the bay.
-    id: "gemini-cli", family: "google", cmd: ["gemini", "--acp", "--allowed-mcp-server-names", "taktfab-none"], modelArgs: (m) => ["--model", m],
+    // Only Taktfab's own request_context server may load: none of your own MCP servers reach the bay.
+    id: "gemini-cli", family: "google", cmd: ["gemini", "--acp", "--allowed-mcp-server-names", "taktfab"], modelArgs: (m) => ["--model", m],
     loginCmd: "gemini", destination: "Google (via Gemini CLI, own login)",
   },
   "codex-acp": {
@@ -237,7 +237,8 @@ export class AcpHarness implements Harness {
         clientInfo: { name: "taktfab", version: "0.0.1" },
       });
       if (init?.protocolVersion !== 1) throw new RpcError(-1, `${bin} speaks ACP version ${init?.protocolVersion}, Taktfab speaks 1`);
-      const s = await conn.request("session/new", { cwd: resolve(t.workdir), mcpServers: [] });
+      const mcpServers = t.context ? [{ name: "taktfab", command: t.context.command, args: t.context.args, env: [] }] : [];
+      const s = await conn.request("session/new", { cwd: resolve(t.workdir), mcpServers });
       sessionId = s.sessionId;
       const modes: string[] = (s.modes?.availableModes ?? []).map((m: any) => m.id);
       const mode = EDIT_MODES.find((m) => modes.includes(m));

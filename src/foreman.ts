@@ -20,8 +20,8 @@ import { route, type RouteChoice } from "./router";
 import { changedFiles, countBySeverity, describe, makeScanner, rank, type Scanner, type SecFinding } from "./security";
 import { sanitizeUntrusted } from "./sanitize";
 import { checkSeal, listFiles, sealFiles, sealHash, type SealManifest } from "./seal";
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 export interface TaskSpec {
   goal: string;
@@ -454,13 +454,28 @@ export class Foreman {
     throw new Error(`sealed tests still failing after ${tries} attempts`);
   }
 
+  /** Append the agents' request_context calls that are not in the ledger yet. */
+  private ingestRequests(run: string, role: string, log: string) {
+    if (!existsSync(log)) return;
+    const seen = this.ledger.events(run).filter((e) => e.type === "kit.requested").length;
+    const lines = readFileSync(log, "utf8").split("\n").filter(Boolean).slice(seen);
+    for (const l of lines) {
+      try {
+        const r = JSON.parse(l);
+        this.ledger.append(run, "kit.requested", { role, what: sanitizeUntrusted(String(r.what)).text, why: sanitizeUntrusted(String(r.why ?? "")).text, files: r.files ?? [] });
+      } catch { /* a torn line */ }
+    }
+  }
+
   /** Kit precision and recall: what the agents changed or read, against what the map offered. */
   private async recordKitUsage(s: RunState, dir: string) {
     const map = s.done.kit?.map;
     if (!map) return;
     const changed = (await git(["diff", "--name-only", `${s.base}...HEAD`], dir)).stdout.split("\n").filter(Boolean);
-    const touched = this.ledger.events(s.id).filter((e) => e.type === "harness.result").flatMap((e) => e.data.touched ?? []);
-    const used = [...new Set([...changed, ...touched])].filter((f) => !f.startsWith(`${s.spec.testDir}/`));
+    const evs = this.ledger.events(s.id);
+    const touched = evs.filter((e) => e.type === "harness.result").flatMap((e) => e.data.touched ?? []);
+    const requested = evs.filter((e) => e.type === "kit.requested").flatMap((e) => e.data.files ?? []);
+    const used = [...new Set([...changed, ...touched, ...requested])].filter((f) => !f.startsWith(`${s.spec.testDir}/`));
     this.ledger.append(s.id, "kit.usage", { project: map.project, items: map.items, ...kitUsage(map.items, used) });
   }
 
@@ -669,7 +684,14 @@ export class Foreman {
     const q = quotaStatus(this.ledger, this.cfg.quotas, this.now()).find((p) => p.pool === pool);
     if (q?.limitedUntil) throw new QuotaError(`the ${pool} subscription is out of quota until ${hhmm(q.limitedUntil)}; ${role} ${h.id} was not started`, pool, q.limitedUntil);
     const before = new Set(await statusLines(s.spec.repo));
-    const r = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000 });
+    const log = join(this.cfg.stateDir, "requests", `${s.id}.jsonl`);
+    let context: { command: string; args: string[] } | undefined;
+    if (this.cfg.kitting.requestContext) {
+      mkdirSync(dirname(log), { recursive: true });
+      context = { command: process.execPath, args: [join(import.meta.dir, "mcp-context.ts"), workdir, log] };
+    }
+    const r = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000, context });
+    this.ingestRequests(s.id, role, log);
     this.record(s.id, role, h, r, prompt.length, attempt, s.done.kit?.residency?.labels ?? []);
     if (!r.ok && isLimited(r.summary)) {
       const resetsAt = parseReset(r.summary, this.now())?.toISOString();

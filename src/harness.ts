@@ -19,7 +19,11 @@ export interface HarnessTask {
   prompt: string;
   workdir: string;
   timeoutMs?: number;
+  /** The request_context MCP server (stdio) to give the agent, if any. */
+  context?: { command: string; args: string[] };
 }
+
+export const CONTEXT_TOOL = "mcp__taktfab__request_context";
 
 export interface HarnessResult {
   ok: boolean;
@@ -92,6 +96,11 @@ const has = async (bin: string) => (await sh(["sh", "-c", `command -v ${bin}`]))
 
 /** Codex arguments that keep your own MCP servers and plugins (browser, computer use) out of the bay.
  *  `-c mcp_servers={}` is merged into the table, not a replacement, so each server is switched off by name. */
+export function codexContext(c?: { command: string; args: string[] }): string[] {
+  if (!c) return [];
+  return ["-c", `mcp_servers.taktfab.command=${JSON.stringify(c.command)}`, "-c", `mcp_servers.taktfab.args=${JSON.stringify(c.args)}`, "-c", "mcp_servers.taktfab.enabled=true"];
+}
+
 export async function codexIsolation(): Promise<string[]> {
   const r = await sh(["codex", "-c", "features.plugins=false", "mcp", "list", "--json"]);
   let servers: Array<{ name: string; enabled?: boolean }> = [];
@@ -108,8 +117,10 @@ class ClaudeCode implements Harness {
   constructor(public model?: string) {}
   available() { return has("claude"); }
   async run(t: HarnessTask): Promise<HarnessResult> {
-    const args = ["claude", "-p", t.prompt, "--output-format", "json", "--permission-mode", "acceptEdits",
-      "--allowedTools", "Read,Edit,Write,Glob,Grep"];
+    // --strict-mcp-config: only the MCP servers given here, none of your own.
+    const args = ["claude", "-p", t.prompt, "--output-format", "json", "--permission-mode", "acceptEdits", "--strict-mcp-config",
+      "--allowedTools", `Read,Edit,Write,Glob,Grep${t.context ? `,${CONTEXT_TOOL}` : ""}`];
+    if (t.context) args.push("--mcp-config", JSON.stringify({ mcpServers: { taktfab: { type: "stdio", ...t.context } } }));
     if (this.model) args.push("--model", this.model);
     const r = await sh(args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
     let j: any = {};
@@ -133,7 +144,7 @@ class Codex implements Harness {
   async run(t: HarnessTask): Promise<HarnessResult> {
     let iso: string[];
     try { iso = await codexIsolation(); } catch (e: any) { return { ok: false, summary: String(e.message), costUsd: 0, destination: "nowhere (not started)", ms: 0 }; }
-    const args = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", ...iso];
+    const args = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", ...iso, ...codexContext(t.context)];
     if (this.model) args.push("--model", this.model);
     args.push(t.prompt);
     const r = await sh(args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
