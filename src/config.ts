@@ -21,6 +21,8 @@ export interface RoleConfig {
 export interface Routing {
   strategy: Strategy;
   objective: Objective;
+  /** After a failed attempt, give the next one to another routed candidate. */
+  cascade: boolean;
 }
 
 export interface SecurityConfig {
@@ -112,6 +114,7 @@ export function normalize(raw: any, baseDir: string): Config {
     routing: {
       strategy: (["bandit", "best", "static"].includes(raw.routing?.strategy) ? raw.routing.strategy : "bandit") as Strategy,
       objective: { quality: 1, cost: 0.3, latency: 0.1, quota: 0.3, ...(raw.routing?.objective ?? {}) },
+      cascade: raw.routing?.cascade !== false,
     },
     security: securityConfig(raw),
     memory: memoryConfig(raw, baseDir, dirname(ledgerPath)),

@@ -111,14 +111,24 @@ function rowsForRun(evs: LedgerEvent[]): FitnessRow[] {
   const testsPassed = evs.some((e) => e.type === "verify.result" && e.data.passed);
   const sealIntact = !evs.some((e) => e.type === "seal.broken");
 
-  const roles = new Map<string, LedgerEvent[]>();
-  for (const e of evs) if (e.type === "harness.result") (roles.get(e.data.role) ?? roles.set(e.data.role, []).get(e.data.role)!).push(e);
+  // One row per role and agent: a run the cascade handed on has a row for each agent that tried.
+  const groups = new Map<string, LedgerEvent[]>();
+  const lastArm = new Map<string, string>();
+  for (const e of evs) {
+    if (e.type !== "harness.result") continue;
+    const arm = e.data.arm ?? armKey(e.data.harness, e.data.model);
+    const k = `${e.data.role}\t${arm}`;
+    (groups.get(k) ?? groups.set(k, []).get(k)!).push(e);
+    lastArm.set(e.data.role, arm);
+  }
 
   const rows: FitnessRow[] = [];
-  for (const [role, rs] of roles) {
+  for (const [k, rs] of groups) {
+    const [role, arm] = k.split("\t") as [string, string];
     const last = rs.at(-1)!.data;
+    const replaced = lastArm.get(role) !== arm; // it failed, and another agent took over
     // A usage limit is nobody's fault: the row waits for a run that finishes.
-    const accepted = done ? true : failed && failed.cause !== "quota" ? (blame(failed.step) === role ? false : null) : null;
+    const accepted = replaced ? false : done ? true : failed && failed.cause !== "quota" ? (blame(failed.step) === role ? false : null) : null;
     const her = obs ? Number(obs.humanEditRatio ?? 0) : done ? 0 : null;
     const rev = obs ? !!obs.reverted : done ? false : null;
     let reward: number | null = null;

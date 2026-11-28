@@ -347,11 +347,23 @@ export class Foreman {
     for (const role of ["tester", "builder"] as const) {
       if (!this.routed(role, s.spec)) continue;
       const other = role === "builder" ? (routes.tester?.family ?? this.pinnedFamily("tester", s.spec)) : this.pinnedFamily("builder", s.spec);
+      const choice = (await this.pickArm(s, role, bucket, residency, other, rows, []))!;
+      this.ledger.append(s.id, "route.chosen", { role, bucket, ...choice });
+      routes[role] = choice;
+    }
+    return routes;
+  }
+
+  /** The router's choice for one role, under every hard constraint. With `exclude` (the cascade) it returns null instead of throwing. */
+  private async pickArm(s: RunState, role: Role, bucket: string, residency: Residency, other: string | undefined, rows: ReturnType<typeof fitnessRows>, exclude: string[]): Promise<RouteChoice | null> {
+    const soft = exclude.length > 0;
+    {
       const installed: Array<{ arm: string; family: string; source: string; remaining?: number }> = [];
       const out: string[] = [];
       const kept: string[] = [];
       const pools = new Map(quotaStatus(this.ledger, this.cfg.quotas, this.now()).map((p) => [p.pool, p]));
       for (const arm of this.cfg.roles[role]!.candidates) {
+        if (exclude.includes(arm)) continue;
         const h = makeHarness(arm);
         if (!allows(residency, h.id, h.model)) { kept.push(arm); continue; } // hard constraint, before anything else
         if (!(await h.available())) continue;
@@ -360,6 +372,7 @@ export class Foreman {
         if (q?.limitedUntil) { out.push(`${arm} (${pool} until ${hhmm(q.limitedUntil)})`); continue; } // hard constraint
         installed.push({ arm, family: h.family, source, remaining: q?.remaining });
       }
+      if (soft && !installed.length) return null;
       if (!installed.length && kept.length && !out.length) {
         throw new Error(`PY023: no ${role} candidate may see this repository (${residency.rules.join("; ")}); left out: ${kept.join(", ")}`);
       }
@@ -368,17 +381,26 @@ export class Foreman {
       if (out.length) this.ledger.append(s.id, "poka.warning", { id: "PY022", message: `out of quota, not considered for the ${role}: ${out.join(", ")}` });
       let candidates = installed.filter((c) => c.family !== other) as typeof installed;
       if (!candidates.length) {
+        if (soft) return null; // never escalate into the other role's family
         candidates = installed;
         this.ledger.append(s.id, "poka.warning", { id: "PY010", message: `every installed ${role} candidate shares the model family "${other}" with the other role` });
       }
-      const choice = route({
+      return route({
         role, bucket, candidates: candidates as any, rows, strategy: this.cfg.routing.strategy, objective: this.cfg.routing.objective,
         perRunUsd: this.cfg.perRunUsd, timeoutMs: this.cfg.timeoutSec * 1000, rand: this.deps.rand,
       });
-      this.ledger.append(s.id, "route.chosen", { role, bucket, ...choice });
-      routes[role] = choice;
     }
-    return routes;
+  }
+
+  /** Cascade (brain.md §2.5): after a failed attempt, hand the next one to the best candidate not tried yet. */
+  private async escalate(s: RunState, current: Harness, tried: string[], attempt: number): Promise<Harness | null> {
+    if (!this.cfg.routing.cascade || !this.routed("builder", s.spec) || !s.done.kit?.residency) return null;
+    const testerFamily = s.done.kit.routes?.tester?.family ?? this.pinnedFamily("tester", s.spec);
+    const rows = fitnessRows(this.ledger).filter((r) => r.run !== s.id);
+    const next = await this.pickArm(s, "builder", s.done.kit.context?.bucket ?? "", s.done.kit.residency, testerFamily, rows, tried);
+    if (!next) return null;
+    this.ledger.append(s.id, "route.escalated", { role: "builder", from: armKey(current.id, current.model), to: next.arm, attempt, reason: next.reason });
+    return makeHarness(next.arm);
   }
 
   private async bayStep(s: RunState): Promise<StepResult> {
@@ -419,13 +441,18 @@ export class Foreman {
 
   private async build(s: RunState): Promise<StepResult> {
     const bay = await this.getBay(s);
-    const builder = this.harnessFor("builder", s.spec, s.done.kit?.routes);
+    let builder = this.harnessFor("builder", s.spec, s.done.kit?.routes);
+    const tried: string[] = [];
     const manifest = s.done.seal.manifest as SealManifest;
     let notes = "";
     const tries = this.cfg.retries + 1;
     for (let attempt = 1; attempt <= tries; attempt++) {
       const spend = this.spendCheck(s);
       if (spend) return spend;
+      if (attempt > 1) {
+        tried.push(armKey(builder.id, builder.model));
+        builder = (await this.escalate(s, builder, tried, attempt)) ?? builder;
+      }
       const prompt = builderPrompt(s, notes);
       const r = await this.runAgent(s, "builder", builder, prompt, bay.workdir, attempt);
 

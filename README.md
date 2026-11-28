@@ -163,7 +163,9 @@ routing:
 
 Each task is classified into a bucket (task type / language / size, such as `bugfix/typescript/m`). The router runs Thompson sampling over the candidates' records in that bucket. Sparse buckets borrow from the role's overall record, and a candidate that isn't installed is skipped. Builder and tester must come from different model families: this is a hard rule, not a preference. The choice is saved in the run, so a resumed run keeps its agent.
 
-The record is the **Fitness Ledger**, one row per run and role, built from the event ledger. Runs from before routing count too. The reward is `accepted × (1 − human_edit_ratio) × (1 − reverted_7d)`. `tfab fitness --observe` fills in the last two from git: lines that people changed in the merged files within 7 days, and any `git revert` of the merge.
+**Cascade.** When a routed builder's attempt fails, the next attempt goes to the best candidate not yet tried in this run, under the same hard rules (residency, quota, a different family from the tester), with the failure output attached. The ledger records `route.escalated`. `routing.cascade: false` keeps one agent for every attempt.
+
+The record is the **Fitness Ledger**, one row per run, role and agent (an agent the cascade replaced scores 0), built from the event ledger. Runs from before routing count too. The reward is `accepted × (1 − human_edit_ratio) × (1 − reverted_7d)`. `tfab fitness --observe` fills in the last two from git: lines that people changed in the merged files within 7 days, and any `git revert` of the merge.
 
 ### Residency: where your code may go
 
@@ -272,9 +274,10 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 - The quota tracker: subscription windows, learned limits and the spend order.
 - Residency rules and data labels as hard routing constraints.
 - Triage of security findings: dedupe, and a local model's advice on the gate.
-- Kitting: a scored repo map under a token budget that learns from what agents used.
+- Kitting: a scored repo map under a token budget that learns from what agents used, and `request_context`.
+- The cascade: a failed attempt goes to the next routed candidate.
 
-Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 127 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
+Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 130 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 
