@@ -40,6 +40,7 @@ Usage:
   tfab memory add "<text>" [--scope project|agent|org] [--role builder] [--repo .]
   tfab memory pending | accept <id> | reject <id>     memory PRs
   tfab memory forget <id> [reason]
+  tfab memory reindex               rebuild the memory index (Mem0) from the git repo
   tfab up [--port 7070]             live cockpit on http://127.0.0.1:7070
 
 Global flags: --config <factory.yaml> --driver local|docker|apple-container`;
@@ -214,6 +215,7 @@ async function main() {
     }
     if (sub === "accept") return console.log(`accepted ${(await cortex.accept(pos[2] ?? "", "cli")).id}`);
     if (sub === "reject") { await cortex.reject(pos[2] ?? ""); return console.log(`rejected ${pos[2]}`); }
+    if (sub === "reindex") return console.log(`reindexed ${await cortex.reindex()} memories into ${cortex.index!.name}`);
     if (sub === "forget") return console.log(`forgot ${(await cortex.forget(pos[2] ?? "", pos.slice(3).join(" "))).id} ${C.dim("(git history keeps it)")}`);
     console.error(`unknown memory command "${sub}"`);
     process.exit(2);

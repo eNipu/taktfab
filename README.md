@@ -126,7 +126,7 @@ bun /path/to/taktfab/src/cli.ts up
 | `mcp scan` | Admission scan of `mcp.servers`: tool poisoning, and the pin for each |
 | `quota [--json]` | Each pool's window: runs and tokens used, the learned limit, when it resets |
 | `fitness [--observe] [--json]` | Which agent wins which kind of task: runs, reward, $/task. `--observe` first checks git for reverts and human edits |
-| `memory [list \| search <q> \| add <text> \| pending \| accept <id> \| reject <id> \| forget <id>]` | What the factory remembers, and memory PRs |
+| `memory [list \| search <q> \| add <text> \| pending \| accept <id> \| reject <id> \| forget <id> \| reindex]` | What the factory remembers, and memory PRs |
 | `lint` | Check `factory.yaml` against the Poka-yoke rules |
 | `up [--port]` | Start the local cockpit |
 
@@ -242,6 +242,15 @@ tfab memory pending
 tfab memory search rounding --repo .
 ```
 
+#### Mem0 as the index
+
+Set `memory.index: { kind: mem0, url: http://127.0.0.1:8888 }` to have a self-hosted Mem0 server search memories by meaning instead of keywords. Git stays the source of truth; Mem0 holds a copy:
+
+- Each scope is its own namespace (`taktfab:agent:<role>`, `taktfab:project:<key>`, `taktfab:org`), so a role's memories never come back for another role.
+- Memories are stored as written (`infer: false`): Mem0 does not rewrite them.
+- Recall uses Mem0's scores for relevance, then recency, trust and the budget as before.
+- If Mem0 is down, the memory is still saved in git and recall falls back to keywords, with a PY021 warning. `tfab memory reindex` rebuilds Mem0 from the git repo.
+
 ### Commentator
 
 The Commentator runs on a local model only: the first model in the `providers.local` entry that `roles.commentator.models.prefer` names and the server has, or `commentator.model`. It reads the ledger, never the code. It writes the status line for each active run in the cockpit and `tfab status`, and the lessons above. It never makes the line wait: until its line is ready, and whenever no local model answers, a plain template stands in. `tfab doctor` shows which model it found.
@@ -309,11 +318,11 @@ Upstream tools appear as `<server>__<tool>`. Each call is recorded as `mcp.call`
 
 Left in M1, each waiting on something only a person can do:
 
-- **Mem0 as a memory index.** It needs a Python install. Cortex already rebuilds its index from the git repo, so Mem0 can be added behind it.
+- **Mem0: trying it.** The adapter is built and tested against a fake Mem0 server. It needs a Mem0 server installed (Python) before it can run for real.
 - **Claude Code over ACP: trying it.** The `claude-acp` harness is built and tested against a fake ACP agent. It needs `@agentclientprotocol/claude-agent-acp` installed before it can run for real.
 - **Agents inside the bay image.** Each agent CLI would need signing in inside the container.
 
-Cognee and the Kaizen night shift are M2. There are 144 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
+Cognee and the Kaizen night shift are M2. There are 153 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 

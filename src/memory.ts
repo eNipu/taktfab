@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { basename, dirname, join, relative } from "node:path";
 import { git, gitOk, shortId, tail } from "./proc";
 import { hasSecret } from "./guards";
+import { Mem0Index, type MemoryIndex } from "./mem0";
 import { sanitizeUntrusted } from "./sanitize";
 
 export type Scope = "agent" | "project" | "org";
@@ -47,9 +48,11 @@ export interface MemoryConfig {
   budgetTokens: number;
   /** "review": model-written memories become memory PRs. "allow": they land directly (never in org scope). */
   untrustedWrites: "review" | "allow";
+  /** A semantic index mirrored from the git repo, such as a Mem0 server. */
+  index?: { kind: "mem0"; url: string; apiKey?: string };
 }
 
-export interface Written { id: string; path: string; pending: boolean; duplicateOf?: string; why?: string }
+export interface Written { id: string; path: string; pending: boolean; duplicateOf?: string; why?: string; indexError?: string }
 
 export interface Recalled { memories: Array<Memory & { score: number }>; tokens: number; text: string }
 
@@ -94,7 +97,35 @@ export function memoryPath(m: Pick<Memory, "id" | "scope" | "role" | "project">)
 export class Cortex {
   /** One git writer at a time. */
   private queue: Promise<unknown> = Promise.resolve();
-  constructor(public cfg: MemoryConfig) {}
+  /** Rebuildable from git at any time; a failure here never loses a memory. */
+  readonly index: MemoryIndex | null;
+  /** The last index failure, for the caller to report. */
+  indexError?: string;
+  constructor(public cfg: MemoryConfig, index?: MemoryIndex | null) {
+    this.index = index !== undefined ? index : cfg.index?.kind === "mem0" ? new Mem0Index(cfg.index.url, cfg.index.apiKey) : null;
+  }
+
+  private async mirror(fn: (ix: MemoryIndex) => Promise<unknown>): Promise<string | undefined> {
+    if (!this.index) return undefined;
+    try { await fn(this.index); this.indexError = undefined; return undefined; } catch (e: any) {
+      return (this.indexError = `${this.index.name}: ${String(e?.message ?? e).slice(0, 200)}`);
+    }
+  }
+
+  /** Relevance from the index, or null to fall back to BM25. */
+  async indexScores(query: string, role?: string, project?: string): Promise<Map<string, number> | null> {
+    if (!this.index) return null;
+    try { return await this.index.search(query, { role, project }); } catch (e: any) {
+      this.indexError = `${this.index.name}: ${String(e?.message ?? e).slice(0, 200)}`;
+      return null;
+    }
+  }
+
+  /** Write every memory on main back into the index. */
+  async reindex(): Promise<number> {
+    if (!this.index) throw new Error("no memory index is configured (memory.index)");
+    return this.index.rebuild(this.all());
+  }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.queue.then(fn, fn);
@@ -155,7 +186,8 @@ export class Cortex {
         writeFileSync(join(this.cfg.dir, path), renderMemory(m));
         await gitOk(["add", "--", path], this.cfg.dir);
         await gitOk(["commit", "-q", "-m", msg, "--", path], this.cfg.dir);
-        return { id: m.id, path, pending: false };
+        const indexError = await this.mirror((ix) => ix.upsert(m));
+        return { id: m.id, path, pending: false, ...(indexError ? { indexError } : {}) };
       }
       await this.commitToBranch(`review/${m.id}`, path, renderMemory(m), `${msg}\n\nNeeds review: ${why}`);
       return { id: m.id, path, pending: true, why };
@@ -210,6 +242,7 @@ export class Cortex {
       await gitOk(["add", "--", path], this.cfg.dir);
       await gitOk(["commit", "-q", "-m", `memory: accept ${id} (reviewed by ${by})`, "--", path], this.cfg.dir);
       await gitOk(["branch", "-D", p.branch], this.cfg.dir);
+      await this.mirror((ix) => ix.upsert(m));
       return m;
     });
   }
@@ -229,17 +262,19 @@ export class Cortex {
       const path = memoryPath(m);
       await gitOk(["rm", "-q", "--", path], this.cfg.dir);
       await gitOk(["commit", "-q", "-m", `memory: forget ${id}${reason ? `: ${reason}` : ""}`], this.cfg.dir);
+      await this.mirror((ix) => ix.remove(id, m));
       return m;
     });
   }
 
   /** The memories for one role on one task, by relevance × recency × trust, packed under the token budget. */
-  recall(q: { query: string; role?: string; project?: string; budgetTokens?: number; now?: Date }): Recalled {
+  recall(q: { query: string; role?: string; project?: string; budgetTokens?: number; now?: Date; relevance?: Map<string, number> | null }): Recalled {
     const now = q.now ?? new Date();
     const pool = this.all().filter((m) =>
       (!m.expires || new Date(m.expires) > now)
       && (m.scope === "org" || (m.scope === "project" && m.project === q.project) || (m.scope === "agent" && m.role === q.role)));
-    const rel = bm25(tokens(q.query), pool.map((m) => tokens(`${m.text} ${m.tags.join(" ")}`)));
+    // The index's semantic scores when there are any, BM25 otherwise.
+    const rel = q.relevance ? pool.map((m) => q.relevance!.get(m.id) ?? 0) : bm25(tokens(q.query), pool.map((m) => tokens(`${m.text} ${m.tags.join(" ")}`)));
     const top = Math.max(0, ...rel);
     const scored = pool.map((m, i) => {
       const ageDays = Math.max(0, (now.getTime() - new Date(m.created).getTime()) / 86_400_000);

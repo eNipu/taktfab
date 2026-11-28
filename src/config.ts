@@ -168,6 +168,9 @@ function memoryConfig(raw: any, baseDir: string, stateDir: string): MemoryConfig
     dir: src ? resolve(baseDir, src) : resolve(stateDir, "memory"),
     budgetTokens: Number(m.budget_tokens ?? 1200),
     untrustedWrites: m.untrusted_writes === "allow" ? "allow" : "review",
+    ...(m.index?.kind === "mem0" || m.indexes?.agent === "mem0" && m.mem0?.url
+      ? { index: { kind: "mem0" as const, url: String(m.index?.url ?? m.mem0?.url ?? "http://127.0.0.1:8888"), apiKey: m.index?.api_key ?? m.mem0?.api_key } }
+      : {}),
   };
 }
 

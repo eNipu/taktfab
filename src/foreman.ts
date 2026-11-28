@@ -281,7 +281,12 @@ export class Foreman {
     const query = `${s.spec.goal} ${bucket.replace(/\//g, " ")} ${(s.spec.scope ?? []).join(" ")}`;
     const out: Record<string, { ids: string[]; text: string; tokens: number }> = {};
     for (const role of ["tester", "builder"] as const) {
-      const r = this.cortex.recall({ query, role, project });
+      const relevance = await this.cortex.indexScores(query, role, project);
+      if (!relevance && this.cortex.indexError) {
+        this.ledger.append(s.id, "poka.warning", { id: "PY021", message: `the memory index failed, so recall fell back to keywords: ${this.cortex.indexError}` });
+        this.cortex.indexError = undefined;
+      }
+      const r = this.cortex.recall({ query, role, project, relevance });
       out[role] = { ids: r.memories.map((m) => m.id), text: r.text, tokens: r.tokens };
       if (r.memories.length) this.ledger.append(s.id, "memory.recalled", { role, ids: out[role]!.ids, tokens: r.tokens });
     }
@@ -335,6 +340,7 @@ export class Foreman {
         const w = await cortex.remember(m);
         written.push(w);
         this.ledger.append(s.id, "memory.written", { id: w.id, scope: m.scope, trust: m.trust, pending: w.pending, why: w.why, duplicateOf: w.duplicateOf });
+        if (w.indexError) this.ledger.append(s.id, "poka.warning", { id: "PY021", message: `memory ${w.id} is saved in git but not in the index: ${w.indexError}; run \`tfab memory reindex\`` });
       } catch (e: any) {
         this.ledger.append(s.id, "poka.warning", { id: "PY003", message: String(e?.message ?? e).slice(0, 200) });
       }
