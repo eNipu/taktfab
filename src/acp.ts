@@ -11,6 +11,7 @@
 //
 //   gemini-cli    `gemini --acp`, own Google login
 //   codex-acp     `codex-acp` (Zed's ACP bridge to Codex), own ChatGPT login
+//   claude-acp    `claude-agent-acp` (the ACP bridge to Claude Code), own Claude login
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import type { Harness, HarnessResult, HarnessTask } from "./harness";
@@ -35,6 +36,11 @@ export const ACP_AGENTS: Record<string, AcpAgent> = {
     // Only Taktfab's own request_context server may load: none of your own MCP servers reach the bay.
     id: "gemini-cli", family: "google", cmd: ["gemini", "--acp", "--allowed-mcp-server-names", "taktfab"], modelArgs: (m) => ["--model", m],
     loginCmd: "gemini", destination: "Google (via Gemini CLI, own login)",
+  },
+  "claude-acp": {
+    // No model flag: the model is chosen through the session's config option.
+    id: "claude-acp", family: "anthropic", cmd: ["claude-agent-acp"],
+    loginCmd: "claude /login", destination: "Anthropic (via Claude Code over ACP, own login)",
   },
   "codex-acp": {
     id: "codex-acp", family: "openai", cmd: ["codex-acp"], modelArgs: (m) => ["-c", `model=${JSON.stringify(m)}`], isolate: codexIsolation,
@@ -250,6 +256,14 @@ export class AcpHarness implements Harness {
       const mode = EDIT_MODES.find((m) => modes.includes(m));
       if (mode && mode !== s.modes?.currentModeId) await conn.request("session/set_mode", { sessionId, modeId: mode });
       const modelOpt = (s.configOptions ?? []).find((o: any) => o.category === "model");
+      if (this.model && !this.agent.modelArgs) {
+        // Pick the model in the session: a config option, or the older session/set_model.
+        const values: string[] = (modelOpt?.options ?? []).map((o: any) => String(o.value));
+        const ids: string[] = (s.models?.availableModels ?? []).map((m: any) => String(m.modelId));
+        if (modelOpt && values.includes(this.model)) await conn.request("session/set_config_option", { sessionId, configId: modelOpt.id, value: this.model });
+        else if (ids.includes(this.model)) await conn.request("session/set_model", { sessionId, modelId: this.model });
+        else throw new RpcError(-1, `${bin} does not offer the model "${this.model}" (it offers: ${[...values, ...ids].join(", ") || "none listed"})`);
+      }
       const usedModel: string | undefined = this.model ?? modelOpt?.currentValue ?? s.models?.currentModelId;
 
       const r = await conn.request("session/prompt", { sessionId, prompt: [{ type: "text", text: t.prompt }] });

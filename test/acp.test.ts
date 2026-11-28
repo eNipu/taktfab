@@ -124,7 +124,7 @@ const HAVE: Record<string, boolean> = {};
 for (const id of Object.keys(ACP_AGENTS)) HAVE[id] = REAL && (await installed(ACP_AGENTS[id]!.cmd[0]!));
 
 describe("real ACP agents (TF_REAL_AGENTS=1)", () => {
-  for (const id of ["codex-acp", "gemini-cli"]) {
+  for (const id of ["codex-acp", "gemini-cli", "claude-acp"]) {
     test.skipIf(!HAVE[id])(`${id} fixes add() in a bay`, async () => {
       const repo = await demoRepo();
       const r = await makeHarness(id).run({ role: "builder", workdir: repo, timeoutMs: 240_000,
@@ -135,4 +135,25 @@ describe("real ACP agents (TF_REAL_AGENTS=1)", () => {
       expect(readFileSync(join(repo, "src/math.js"), "utf8")).toMatch(/a\s*\+\s*b/);
     }, 300_000);
   }
+});
+
+describe("claude-acp, and models chosen in the session", () => {
+  const agent = { ...ACP_AGENTS["claude-acp"]! };
+  test("claude-acp: Anthropic family, the Claude pool, a subscription", () => {
+    expect(makeHarness("claude-acp")).toMatchObject({ id: "claude-acp", family: "anthropic" });
+    expect(familyOf("claude-acp", "qwen3-coder")).toBe("qwen");
+  });
+  test("with no model flag, the model is set through the session's config option", async () => {
+    process.env.FAKE_ACP = "build";
+    const r = await new AcpHarness(agent, "fake-2", ["bun", FAKE]).run(task(await demoRepo()));
+    expect(r.ok).toBe(true);
+    expect(r.summary).toContain("model=fake-2");
+    expect(r.model).toBe("fake-2");
+  }, 30_000);
+  test("a model the agent does not offer fails clearly, before the prompt", async () => {
+    process.env.FAKE_ACP = "build";
+    const r = await new AcpHarness(agent, "opus-99", ["bun", FAKE]).run(task(await demoRepo()));
+    expect(r.ok).toBe(false);
+    expect(r.summary).toContain('does not offer the model "opus-99" (it offers: fake-1, fake-2)');
+  }, 30_000);
 });

@@ -138,6 +138,7 @@ bun /path/to/taktfab/src/cli.ts up
 | `codex` | `codex exec --sandbox workspace-write` | Your Codex login; Codex's own sandbox |
 | `codex-acp` | `codex-acp` over ACP, in its `auto` preset | Your Codex login; Taktfab answers its permission requests |
 | `gemini-cli` | `gemini --acp` | Your Google login; Taktfab serves its file reads and writes |
+| `claude-acp` | `claude-agent-acp` over ACP | Your Claude login; needs `npm install -g @agentclientprotocol/claude-agent-acp`. Its model is chosen through the session (`claude-acp@<model>`) |
 | `opencode[:model]` | `opencode run --standalone -m <model>` | Any OpenCode model, e.g. `opencode:ollama/qwen3-coder:30b` for fully local |
 
 Any spec takes a model as `spec@model`, for example `codex-acp@gpt-5.5`. Override per task with `--tester` and `--builder`. If both come from the same model family, lint warns (PY010). A vendor CLI pointed at another family's model (Codex at a local Qwen, say) counts as that model's family.
@@ -309,7 +310,7 @@ Upstream tools appear as `<server>__<tool>`. Each call is recorded as `mcp.call`
 Left in M1, each waiting on something only a person can do:
 
 - **Mem0 as a memory index.** It needs a Python install. Cortex already rebuilds its index from the git repo, so Mem0 can be added behind it.
-- **Claude Code over ACP.** It needs `@agentclientprotocol/claude-agent-acp` installed. The headless `claude-code` harness works meanwhile.
+- **Claude Code over ACP: trying it.** The `claude-acp` harness is built and tested against a fake ACP agent. It needs `@agentclientprotocol/claude-agent-acp` installed before it can run for real.
 - **Agents inside the bay image.** Each agent CLI would need signing in inside the container.
 
 Cognee and the Kaizen night shift are M2. There are 144 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.

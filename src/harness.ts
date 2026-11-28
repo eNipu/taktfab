@@ -6,6 +6,7 @@
 //   codex             `codex exec --sandbox workspace-write`, own subscription login
 //   codex-acp         Codex over ACP (src/acp.ts), own subscription login
 //   gemini-cli        `gemini --acp` (src/acp.ts), own Google login
+//   claude-acp        `claude-agent-acp` (src/acp.ts), own Claude login
 //   opencode[:model]  `opencode run -m <model>` (e.g. opencode:ollama/qwen3-coder)
 //   scripted:<name>   deterministic functions, for tests and demos
 // Any harness takes a model as `harness@model`.
@@ -51,7 +52,7 @@ export interface Harness {
   run(task: HarnessTask): Promise<HarnessResult>;
 }
 
-const VENDOR: Record<string, string> = { "claude-code": "anthropic", codex: "openai", "codex-acp": "openai", "gemini-cli": "google" };
+const VENDOR: Record<string, string> = { "claude-code": "anthropic", "claude-acp": "anthropic", codex: "openai", "codex-acp": "openai", "gemini-cli": "google" };
 
 export function familyOf(harness: string, model?: string): string {
   if (harness.startsWith("scripted:")) return harness.split(":")[2] ?? "scripted";
@@ -222,5 +223,5 @@ export function makeHarness(spec: string, model?: string): Harness {
   if (spec === "codex") return new Codex(model);
   if (ACP_AGENTS[spec]) return new AcpHarness(ACP_AGENTS[spec], model);
   if (spec === "opencode" || spec.startsWith("opencode:")) return new OpenCode(model ?? (spec.split(":").slice(1).join(":") || undefined));
-  throw new Error(`unknown harness "${spec}" (supported: claude-code, codex, codex-acp, gemini-cli, opencode[:model], scripted:<name>)`);
+  throw new Error(`unknown harness "${spec}" (supported: claude-code, claude-acp, codex, codex-acp, gemini-cli, opencode[:model], scripted:<name>)`);
 }

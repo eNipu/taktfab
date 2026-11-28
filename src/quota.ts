@@ -18,7 +18,7 @@ export interface PoolConfig { windowMs: number; tokens?: number; runs?: number }
 export function poolOf(harness: string, model?: string): { pool: string; source: CostSource } {
   const source = costSource(harness, model);
   if (source !== "subscription") return { pool: source, source };
-  if (harness === "claude-code") return { pool: "claude", source };
+  if (harness === "claude-code" || harness === "claude-acp") return { pool: "claude", source };
   if (harness === "codex" || harness === "codex-acp") return { pool: "chatgpt", source };
   if (harness === "gemini-cli") return { pool: "gemini", source };
   return { pool: harness, source };

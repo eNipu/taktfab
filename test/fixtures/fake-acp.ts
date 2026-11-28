@@ -29,13 +29,14 @@ async function prompt(id: number, p: any) {
   const far = await ask("session/request_permission", { sessionId: sid, toolCall: { toolCallId: "t4", title: "edit etc", kind: "edit", locations: [{ path: "/etc/hosts" }] }, options: opts });
   const term = await ask("terminal/create", { sessionId: sid, command: "ls" });
   say(sid, `write=${answer(w)} read=${r.result?.content === GOOD ? "same" : "differs"} escape=${answer(escape)} hook=${answer(hook)} `);
-  say(sid, `edit=${edit.result.outcome.optionId} exec=${exec.result.outcome.optionId} far=${far.result.outcome.optionId} term=${answer(term)} mode=${chosen}`);
+  say(sid, `edit=${edit.result.outcome.optionId} exec=${exec.result.outcome.optionId} far=${far.result.outcome.optionId} term=${answer(term)} mode=${chosen} model=${model}`);
   out({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 10, size: 100, cost: { amount: 0.25, currency: "USD" } } } });
   out({ id, result: { stopReason: "end_turn", usage: { inputTokens: 120, outputTokens: 30, totalTokens: 150 } } });
 }
 
 let cwd = "";
 let chosen = "read-only";
+let model = process.env.FAKE_MODEL ?? "fake-1";
 let buf = "";
 process.stdout.write("not json: some agents log to stdout\n");
 for await (const chunk of Bun.stdin.stream()) {
@@ -52,8 +53,11 @@ for await (const chunk of Bun.stdin.stream()) {
       else out({ id: m.id, result: {
         sessionId: "s1",
         modes: { currentModeId: "read-only", availableModes: [{ id: "read-only" }, { id: "auto" }, { id: "full-access" }] },
-        configOptions: [{ id: "model", category: "model", type: "select", currentValue: process.env.FAKE_MODEL ?? "fake-1", options: [] }],
+        configOptions: [{ id: "model", category: "model", type: "select", currentValue: model, options: [{ value: "fake-1" }, { value: "fake-2" }] }],
       } });
+    } else if (m.method === "session/set_config_option") {
+      model = m.params.value;
+      out({ id: m.id, result: {} });
     } else if (m.method === "session/set_mode") {
       chosen = m.params.modeId;
       out({ id: m.id, result: {} });

@@ -53,7 +53,7 @@ export function armKey(harness: string, model?: string): string {
 
 export function costSource(harness: string, model?: string): CostSource {
   if (harness.startsWith("scripted:")) return "local";
-  if (["claude-code", "codex", "codex-acp", "gemini-cli"].includes(harness)) return model?.startsWith("api:") ? "api" : "subscription";
+  if (["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli"].includes(harness)) return model?.startsWith("api:") ? "api" : "subscription";
   const m = model ?? harness.split(":").slice(1).join(":");
   return /^(ollama|lmstudio|mlx|vllm)\//.test(m) ? "local" : "api";
 }
