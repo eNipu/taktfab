@@ -31,6 +31,8 @@ export interface HarnessResult {
   ms: number;
   /** The model the agent says it used, when it was not pinned. */
   model?: string;
+  /** Files the agent read or wrote, relative to the bay, when the harness can tell (ACP). */
+  touched?: string[];
 }
 
 export interface Harness {

@@ -202,6 +202,12 @@ A finding at or above `security.block_at` (default `high`, or the threshold in `
 
 Before the gate, findings are triaged. Reports of the same thing from several scanners (one CVE from both osv-scanner and trivy) merge into one. Then, if a local model answers (the Commentator's), it reads each finding with the code around it and says whether it is real, how exploitable it is, and why. That advice shows on the G-sec gate. A medium finding it rates real and highly exploitable is raised to high. Its advice never unblocks anything by default: code can carry text aimed at the model, so a "likely false positive" still waits for you. `security.triage: filter` lets it drop likely false positives, never a secret or a critical finding. `security.triage: off` skips the model.
 
+### Kitting: the repo map
+
+At the kit step, every tracked file in the task's scope is scored. The score multiplies relevance (BM25 of the goal against the path, the exported names and the first comment), proximity (inside `--scope` or not) and usefulness: how often runs in this project actually used the file. The best files go into both agents' prompts with their exported names, up to `kitting.map_tokens` (default 1500). The rest are listed by path, up to `kitting.index_tokens` (default 400), so the agent knows they exist.
+
+After the build, `kit.usage` records what the agents used: the files the change touched, plus the files an ACP agent read or wrote. Files used but not kitted, and files kitted but never used, adjust the next run's scores. Kit precision and recall are in each `kit.usage` event. `kitting.map_tokens: 0` turns the map off.
+
 ### Memory (Cortex)
 
 The factory remembers in its own git repo (`memory.source_of_truth`, default `.taktfab/memory`). Each memory is one Markdown file with YAML front matter: scope, trust and provenance (the run, who wrote it, the ledger events behind it). You can read, edit, delete or revert memories like any other file. Taktfab rebuilds its index from the files every time, so a hand edit counts at once.
@@ -266,8 +272,9 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 - The quota tracker: subscription windows, learned limits and the spend order.
 - Residency rules and data labels as hard routing constraints.
 - Triage of security findings: dedupe, and a local model's advice on the gate.
+- Kitting: a scored repo map under a token budget that learns from what agents used.
 
-Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 118 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
+Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 126 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 

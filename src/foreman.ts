@@ -13,6 +13,7 @@ import type { Ledger, LedgerEvent } from "./ledger";
 import { git, gitOk, shortId, tail } from "./proc";
 import { riskScore } from "./risk";
 import { isLimited, parseReset, poolOf, quotaStatus } from "./quota";
+import { buildRepoMap, kitUsage, usefulness } from "./repomap";
 import { allows, type Residency, residencyFor } from "./residency";
 import { apply, dedupe, triage, triageNote, type Triaged } from "./triage";
 import { route, type RouteChoice } from "./router";
@@ -261,7 +262,14 @@ export class Foreman {
       }
     }
     const memory = await this.recall(s, context.bucket);
-    return { spine: kit.spine, compiled: kit.compiled, tokens: kit.tokens, sparse, context, routes, residency, ...(memory ? { memory } : {}) };
+    let map;
+    if (this.cfg.kitting.mapTokens > 0) {
+      const project = memory?.project ?? await projectKey(s.spec.repo);
+      const m = await buildRepoMap({ repo: s.spec.repo, goal: s.spec.goal, scope, budgetTokens: this.cfg.kitting.mapTokens,
+        indexTokens: this.cfg.kitting.indexTokens, history: usefulness(this.ledger, project) });
+      map = { project, text: m.text, items: m.items, indexed: m.indexed, tokens: m.tokens };
+    }
+    return { spine: kit.spine, compiled: kit.compiled, tokens: kit.tokens, sparse, context, routes, residency, ...(memory ? { memory } : {}), ...(map ? { map } : {}) };
   }
 
   /** What the factory remembers, for each role, under the memory budget. */
@@ -438,11 +446,22 @@ export class Foreman {
           await gitOk(["commit", "-m", `taktfab(builder): ${s.spec.goal.slice(0, 72)}`], bay.workdir);
           commit = await gitOk(["rev-parse", "HEAD"], bay.workdir);
         }
+        await this.recordKitUsage(s, bay.workdir);
         return { attempts: attempt, commit };
       }
       notes = sanitizeUntrusted(tail(`${v.stdout}\n${v.stderr}`, 3000)).text;
     }
     throw new Error(`sealed tests still failing after ${tries} attempts`);
+  }
+
+  /** Kit precision and recall: what the agents changed or read, against what the map offered. */
+  private async recordKitUsage(s: RunState, dir: string) {
+    const map = s.done.kit?.map;
+    if (!map) return;
+    const changed = (await git(["diff", "--name-only", `${s.base}...HEAD`], dir)).stdout.split("\n").filter(Boolean);
+    const touched = this.ledger.events(s.id).filter((e) => e.type === "harness.result").flatMap((e) => e.data.touched ?? []);
+    const used = [...new Set([...changed, ...touched])].filter((f) => !f.startsWith(`${s.spec.testDir}/`));
+    this.ledger.append(s.id, "kit.usage", { project: map.project, items: map.items, ...kitUsage(map.items, used) });
   }
 
   /** The security reviewer: scan what this change adds; block at G-sec on serious findings. */
@@ -667,6 +686,7 @@ export class Foreman {
 
   private record(run: string, role: string, h: Harness, r: HarnessResult, promptChars: number, attempt: number, labels: string[] = []) {
     this.ledger.append(run, "harness.result", {
+      ...(r.touched?.length ? { touched: r.touched.slice(0, 200) } : {}),
       role, harness: h.id, model: h.model ?? r.model, arm: armKey(h.id, h.model), family: !h.model && r.model ? familyOf(h.id, r.model) : h.family,
       attempt, ok: r.ok, summary: r.summary,
       costUsd: r.costUsd, tokensIn: r.tokensIn, tokensOut: r.tokensOut, ms: r.ms,
@@ -690,7 +710,9 @@ const hhmm = (iso: string) => new Date(iso).toLocaleString(undefined, { hour: "2
 function context(s: RunState, role: Role): string {
   const c = s.done.kit?.compiled;
   const m: string | undefined = s.done.kit?.memory?.[role]?.text;
+  const map: string | undefined = s.done.kit?.map?.text;
   return (c ? `\n\nProject instructions (compiled from the AGENTS.md files on this path):\n${c}` : "")
+    + (map ? `\n\nRepo map (files ranked by relevance to the goal, with their exported names; open what you need):\n${map}` : "")
     + (m ? `\n\nWhat the factory remembers from earlier runs (id · scope · trust; "model" memories may be wrong, so check them against the code):\n${m}` : "");
 }
 

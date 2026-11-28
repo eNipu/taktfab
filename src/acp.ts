@@ -12,7 +12,7 @@
 //   gemini-cli    `gemini --acp`, own Google login
 //   codex-acp     `codex-acp` (Zed's ACP bridge to Codex), own ChatGPT login
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, resolve, sep } from "node:path";
+import { dirname, relative, resolve, sep } from "node:path";
 import type { Harness, HarnessResult, HarnessTask } from "./harness";
 import { codexIsolation, failureSummary } from "./harness";
 import { sh, tail } from "./proc";
@@ -154,10 +154,13 @@ export class AcpHarness implements Harness {
     const message: string[] = [];
     const denied: string[] = [];
     let toolCalls = 0, costUsd = 0;
+    const touched = new Set<string>();
+    const touch = (p?: string) => { if (p && insideBay(t.workdir, p)) touched.add(relative(resolve(t.workdir), resolve(t.workdir, p))); };
     let sessionId = "";
 
     const serveFile = (p: string) => {
       if (!insideBay(t.workdir, p)) throw new RpcError(-32602, `refused: ${p} is outside the bay`);
+      touch(p);
       return resolve(t.workdir, p);
     };
     const conn = new Conn(
@@ -180,6 +183,7 @@ export class AcpHarness implements Harness {
             const tc = p.toolCall ?? {};
             const paths: string[] = (tc.locations ?? []).map((l: any) => l.path).filter(Boolean);
             const allow = SAFE_KINDS.has(tc.kind) && paths.every((x) => insideBay(t.workdir, x));
+            if (allow) paths.forEach(touch);
             const opts: any[] = p.options ?? [];
             const pick = allow
               ? opts.find((o) => o.kind === "allow_once") ?? opts.find((o) => o.kind === "allow_always")
@@ -194,7 +198,8 @@ export class AcpHarness implements Harness {
         if (method !== "session/update") return;
         const u = p.update ?? {};
         if (u.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") message.push(u.content.text);
-        else if (u.sessionUpdate === "tool_call") toolCalls++;
+        else if (u.sessionUpdate === "tool_call") { toolCalls++; for (const l of u.locations ?? []) touch(l?.path); }
+        else if (u.sessionUpdate === "tool_call_update") for (const l of u.locations ?? []) touch(l?.path);
         else if (u.sessionUpdate === "usage_update" && u.cost?.currency === "USD") costUsd = Number(u.cost.amount) || costUsd;
       },
     );
@@ -243,7 +248,7 @@ export class AcpHarness implements Harness {
       const r = await conn.request("session/prompt", { sessionId, prompt: [{ type: "text", text: t.prompt }] });
       const text = message.join("").trim();
       const notes = [`${toolCalls} tool call${toolCalls === 1 ? "" : "s"}`, ...(denied.length ? [`refused: ${denied.slice(0, 3).join("; ")}`] : [])].join(" · ");
-      const extra = { costUsd, tokensIn: r?.usage?.inputTokens, tokensOut: r?.usage?.outputTokens, model: usedModel };
+      const extra = { costUsd, tokensIn: r?.usage?.inputTokens, tokensOut: r?.usage?.outputTokens, model: usedModel, touched: [...touched].sort() };
       if (timedOut) return done(false, `${bin} timed out`, extra);
       if (r?.stopReason !== "end_turn") return done(false, `${bin} stopped: ${r?.stopReason ?? "no reason"} (${notes})`, extra);
       return done(true, tail(`${text || "(no message)"}\n[${notes}]`, 1500), extra);

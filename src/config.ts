@@ -50,6 +50,8 @@ export interface Config {
   routing: Routing;
   security: SecurityConfig;
   memory: MemoryConfig;
+  /** The repo map in each prompt: tokens for ranked files, and for the index of the rest. 0 switches it off. */
+  kitting: { mapTokens: number; indexTokens: number };
   /** Per-pool quota windows and limits: claude, chatgpt, gemini. */
   quotas: Record<string, Partial<PoolConfig>>;
   g1: "human" | "auto";
@@ -113,6 +115,7 @@ export function normalize(raw: any, baseDir: string): Config {
     },
     security: securityConfig(raw),
     memory: memoryConfig(raw, baseDir, dirname(ledgerPath)),
+    kitting: { mapTokens: Number(raw.kitting?.map_tokens ?? 1500), indexTokens: Number(raw.kitting?.index_tokens ?? 400) },
     quotas: Object.fromEntries(Object.entries<any>(raw.quotas ?? {}).map(([k, v]) => [k, {
       ...(v?.window ? { windowMs: parseDuration(v.window) * 1000 } : {}),
       ...(v?.tokens ? { tokens: Number(v.tokens) } : {}),
