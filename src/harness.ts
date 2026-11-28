@@ -21,6 +21,8 @@ export interface HarnessTask {
   timeoutMs?: number;
   /** The request_context MCP server (stdio) to give the agent, if any. */
   context?: { command: string; args: string[] };
+  /** guards.tools: decide a permission request before the built-in default. */
+  policy?: (q: { kind?: string; title?: string; paths: string[] }) => "allow" | "deny" | undefined;
 }
 
 export const CONTEXT_TOOL = "mcp__taktfab__request_context";
@@ -37,6 +39,8 @@ export interface HarnessResult {
   model?: string;
   /** Files the agent read or wrote, relative to the bay, when the harness can tell (ACP). */
   touched?: string[];
+  /** Permission requests the agent made, when the harness can tell (ACP). */
+  permissions?: { allowed: number; denied: number; byRule: number };
 }
 
 export interface Harness {

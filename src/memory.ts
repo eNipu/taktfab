@@ -17,6 +17,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { git, gitOk, shortId, tail } from "./proc";
+import { hasSecret } from "./guards";
 import { sanitizeUntrusted } from "./sanitize";
 
 export type Scope = "agent" | "project" | "org";
@@ -52,10 +53,6 @@ export interface Written { id: string; path: string; pending: boolean; duplicate
 
 export interface Recalled { memories: Array<Memory & { score: number }>; tokens: number; text: string }
 
-const SECRET = [
-  /\bAKIA[0-9A-Z]{16}\b/, /\bgh[pousr]_[A-Za-z0-9]{30,}\b/, /\bsk-(ant-|proj-)?[A-Za-z0-9_-]{20,}\b/,
-  /\bxox[abpr]-[A-Za-z0-9-]{10,}\b/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\bAIza[0-9A-Za-z_-]{35}\b/,
-];
 const STOP = new Set("the and for with that this from into when then than are was were will not but you your its it's has have had can should would could must use used using only also each any all one two our out about after before over make made".split(" "));
 
 export const tokens = (s: string) => (s.toLowerCase().match(/[a-z0-9_]+/g) ?? []).filter((w) => w.length >= 3 && !STOP.has(w));
@@ -139,7 +136,7 @@ export class Cortex {
       const clean = sanitizeUntrusted(input.text);
       const text = clean.text.trim();
       if (!text) throw new Error("empty memory");
-      if (SECRET.some((re) => re.test(text))) throw new Error("PY003: this memory looks like it contains a secret; it was not saved");
+      if (hasSecret(text)) throw new Error("PY003: this memory looks like it contains a secret; it was not saved");
       const m: Memory = { ...input, id: input.id ?? shortId("m"), text, tags: input.tags ?? [], created: new Date().toISOString() };
       if (m.scope === "agent" && !m.role) throw new Error("an agent-scope memory needs a role");
       if (m.scope === "project" && !m.project) throw new Error("a project-scope memory needs a project");

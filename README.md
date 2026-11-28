@@ -244,6 +244,12 @@ tfab memory search rounding --repo .
 
 The Commentator runs on a local model only: the first model in the `providers.local` entry that `roles.commentator.models.prefer` names and the server has, or `commentator.model`. It reads the ledger, never the code. It writes the status line for each active run in the cockpit and `tfab status`, and the lessons above. It never makes the line wait: until its line is ready, and whenever no local model answers, a plain template stands in. `tfab doctor` shows which model it found.
 
+### Runtime guards
+
+- **Tool policy.** `guards.tools` rules are checked on every permission request an ACP agent makes, before the built-in default (reads and edits inside the bay; nothing else). A rule matches on `role`, `kind` (read, edit, execute, …), `path` (a glob over the files) and `command` (a glob over the request's title). The first match decides `allow` or `deny`. A rule can allow a command, such as `bun test*` for the builder, but nothing outside the bay. Five or more refusals in one attempt raise PY025.
+- **Output filter.** Anything that looks like a secret (cloud keys, tokens, private keys, bearer headers) is redacted in what the ledger keeps from agents and tests: summaries, test output, the failure notes passed to the next attempt, and `request_context` queries.
+- **Scope.** With `--scope`, files an agent changed outside it raise PY024 and add 10 to the merge risk. A scoped bay is a sparse checkout, so those files are not merged; the warning says so instead of dropping them silently.
+
 ### Safety rules (Poka-yoke)
 
 | Rule | Catches |
@@ -261,6 +267,8 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 | PY020 | Security scanning switched off, or a scanner that failed or is missing |
 | PY021 | Model-written memories allowed in without review, or a Commentator that failed |
 | PY022 | Router candidates left out because their subscription is out of quota |
+| PY024 | Files changed outside the task's `--scope` |
+| PY025 | An agent refused five or more permission requests in one attempt |
 | PY023 | An agent a residency rule or data label forbids for this repository (run fails before it starts) |
 | PY003 | A memory that looks like it contains a secret (not saved) |
 
@@ -282,8 +290,9 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 - Kitting: a scored repo map under a token budget that learns from what agents used, and `request_context`.
 - The cascade: a failed attempt goes to the next routed candidate.
 - The data-flow view: `tfab flow` and a Sankey in the cockpit, plus JSONL export of the ledger.
+- Runtime guards: a tool policy, secret redaction in the ledger, and scope checks.
 
-Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 132 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
+Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 138 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 

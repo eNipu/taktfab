@@ -140,6 +140,12 @@ memory:
   provenance: required
   untrusted_writes: review                  # model-written memories become memory PRs (tfab memory pending)
 
+# ---------- Runtime guards ----------
+guards:
+  tools:                                    # checked on every permission request an agent makes; first match wins
+    - { role: builder, kind: execute, command: "bun test*", decision: allow }
+    - { kind: edit, path: "migrations/**", decision: deny }
+
 # ---------- Gates ----------
 gates:                                      # Jidoka: stop the line, call a human
   G1_design:   { when: "role == architect", approve: human }

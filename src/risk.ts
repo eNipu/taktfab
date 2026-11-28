@@ -11,6 +11,8 @@ export interface RiskInput {
   crossFamilyDisagreement?: boolean;
   /** Medium findings, plus serious ones a human already waved through at G-sec. */
   securityFindings?: number;
+  /** Files changed outside the task's --scope. */
+  outsideScope?: number;
 }
 
 export const SENSITIVE = [
@@ -33,6 +35,7 @@ export function riskScore(i: RiskInput): { score: number; reasons: string[] } {
   score += 10 * (1 - cov);
   if (cov < 0.5) reasons.push("diff is poorly covered by tests");
   if (i.securityFindings) { score += Math.min(15, 5 * i.securityFindings); reasons.push(`${i.securityFindings} security finding${i.securityFindings === 1 ? "" : "s"}`); }
+  if (i.outsideScope) { score += 10; reasons.push(`${i.outsideScope} file${i.outsideScope === 1 ? "" : "s"} changed outside the task's scope`); }
   if (i.crossFamilyDisagreement) { score += 5; reasons.push("reviewers from different model families disagree"); }
   return { score: Math.round(score), reasons };
 }

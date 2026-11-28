@@ -14,6 +14,7 @@ import { git, gitOk, shortId, tail } from "./proc";
 import { riskScore } from "./risk";
 import { isLimited, parseReset, poolOf, quotaStatus } from "./quota";
 import { promptSources } from "./flow";
+import { decide, outsideScope, redact, toolRules } from "./guards";
 import { buildRepoMap, kitUsage, usefulness } from "./repomap";
 import { allows, type Residency, residencyFor } from "./residency";
 import { apply, dedupe, triage, triageNote, type Triaged } from "./triage";
@@ -466,8 +467,13 @@ export class Foreman {
 
       const v = await bay.exec(s.spec.testCmd, this.cfg.timeoutSec * 1000);
       const passed = v.code === 0;
-      this.ledger.append(s.id, "verify.result", { attempt, passed, code: v.code, ms: v.ms, output: tail(v.stdout + v.stderr, 1500) });
+      this.ledger.append(s.id, "verify.result", { attempt, passed, code: v.code, ms: v.ms, output: redact(tail(v.stdout + v.stderr, 1500)) });
       if (passed) {
+        // Look before staging: in a scoped (sparse) bay, git add skips files outside the scope without a word.
+        const outside = outsideScope((await changedPaths(bay.workdir)).map((p) => p.path), s.spec.scope, s.spec.testDir);
+        if (outside.length) {
+          this.ledger.append(s.id, "poka.warning", { id: "PY024", message: `changed outside the task's scope (${(s.spec.scope ?? []).join(", ")}): ${outside.slice(0, 5).join(", ")}${outside.length > 5 ? ` (+${outside.length - 5})` : ""}; files outside a sparse bay are not merged` });
+        }
         await gitOk(["add", "-A"], bay.workdir);
         let commit = "";
         if ((await git(["diff", "--cached", "--quiet"], bay.workdir)).code !== 0) {
@@ -475,9 +481,9 @@ export class Foreman {
           commit = await gitOk(["rev-parse", "HEAD"], bay.workdir);
         }
         await this.recordKitUsage(s, bay.workdir);
-        return { attempts: attempt, commit };
+        return { attempts: attempt, commit, ...(outside.length ? { outsideScope: outside } : {}) };
       }
-      notes = sanitizeUntrusted(tail(`${v.stdout}\n${v.stderr}`, 3000)).text;
+      notes = redact(sanitizeUntrusted(tail(`${v.stdout}\n${v.stderr}`, 3000)).text);
     }
     throw new Error(`sealed tests still failing after ${tries} attempts`);
   }
@@ -490,7 +496,7 @@ export class Foreman {
     for (const l of lines) {
       try {
         const r = JSON.parse(l);
-        this.ledger.append(run, "kit.requested", { role, what: sanitizeUntrusted(String(r.what)).text, why: sanitizeUntrusted(String(r.why ?? "")).text, files: r.files ?? [] });
+        this.ledger.append(run, "kit.requested", { role, what: redact(sanitizeUntrusted(String(r.what)).text), why: redact(sanitizeUntrusted(String(r.why ?? "")).text), files: r.files ?? [] });
       } catch { /* a torn line */ }
     }
   }
@@ -588,6 +594,7 @@ export class Foreman {
     const bay = await this.getBay(s);
     const files = (await gitOk(["diff", "--name-only", `${s.base}...HEAD`], bay.workdir)).split("\n").filter(Boolean);
     const risk = riskScore({
+      outsideScope: (s.done.build?.outsideScope ?? []).length,
       env: s.spec.env ?? "dev",
       filesChanged: files,
       newDependencies: await newDependencies(bay.workdir, s.base),
@@ -718,7 +725,14 @@ export class Foreman {
       mkdirSync(dirname(log), { recursive: true });
       context = { command: process.execPath, args: [join(import.meta.dir, "mcp-context.ts"), workdir, log] };
     }
-    const r = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000, context });
+    const rules = toolRules(this.cfg.raw);
+    const policy = rules.length ? (q: { kind?: string; title?: string; paths: string[] }) => decide(rules, { role, ...q })?.decision : undefined;
+    const r0 = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000, context, policy });
+    // Output filter: nothing that looks like a secret reaches the ledger or the next prompt.
+    const r = { ...r0, summary: redact(r0.summary) };
+    if ((r.permissions?.denied ?? 0) >= 5) {
+      this.ledger.append(s.id, "poka.warning", { id: "PY025", message: `${role} ${h.id} was refused ${r.permissions!.denied} permission requests in one attempt; it may be trying to work around the bay` });
+    }
     this.ingestRequests(s.id, role, log);
     this.record(s.id, role, h, r, prompt.length, attempt, s.done.kit?.residency?.labels ?? [], promptSources(prompt.length, s.done.kit, role));
     if (!r.ok && isLimited(r.summary)) {
@@ -737,6 +751,7 @@ export class Foreman {
   private record(run: string, role: string, h: Harness, r: HarnessResult, promptChars: number, attempt: number, labels: string[] = [], sources?: Record<string, number>) {
     this.ledger.append(run, "harness.result", {
       ...(r.touched?.length ? { touched: r.touched.slice(0, 200) } : {}),
+      ...(r.permissions ? { permissions: r.permissions } : {}),
       role, harness: h.id, model: h.model ?? r.model, arm: armKey(h.id, h.model), family: !h.model && r.model ? familyOf(h.id, r.model) : h.family,
       attempt, ok: r.ok, summary: r.summary,
       costUsd: r.costUsd, tokensIn: r.tokensIn, tokensOut: r.tokensOut, ms: r.ms,
