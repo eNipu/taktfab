@@ -74,6 +74,11 @@ budgets:
   per_day_usd: 25
   on_exceed: gate                           # gate | stop | downgrade
 
+quotas:                                     # subscription windows; limits are learned from observed usage limits
+  claude:  { window: 5h }                   # add `tokens: N` or `runs: N` to set a limit yourself
+  chatgpt: { window: 5h }                   # codex and codex-acp share this pool
+  gemini:  { window: 24h }
+
 # ---------- Team ----------
 roles:
   architect:

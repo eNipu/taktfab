@@ -5,6 +5,7 @@ import { Commentator } from "./commentator";
 import type { Config } from "./config";
 import { statusLine } from "./commentator";
 import { fitnessRows, summarize } from "./fitness";
+import { quotaStatus } from "./quota";
 import type { Foreman } from "./foreman";
 
 export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = new Commentator()) {
@@ -26,7 +27,7 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
         const memory = foreman.cortex
           ? { count: foreman.cortex.all().length, dir: foreman.cortex.cfg.dir, pending: (await foreman.cortex.pending()).map((p) => ({ id: p.id, scope: p.memory.scope, role: p.memory.role, text: p.memory.text, why: p.why, by: p.memory.provenance.by, run: p.memory.provenance.run })) }
           : null;
-        return json({ name: cfg.name, runs, gates: foreman.openGates(), audit: foreman.ledger.verify(), daily: foreman.daily(), fitness: summarize(fitnessRows(foreman.ledger)), memory, events: foreman.ledger.events().slice(-40).reverse() });
+        return json({ name: cfg.name, runs, gates: foreman.openGates(), audit: foreman.ledger.verify(), daily: foreman.daily(), quota: quotaStatus(foreman.ledger, cfg.quotas).filter((q) => q.source === "subscription"), fitness: summarize(fitnessRows(foreman.ledger)), memory, events: foreman.ledger.events().slice(-40).reverse() });
       },
       "/api/memory/:id/:action": {
         POST: async (req) => {
@@ -109,7 +110,7 @@ button.andon.on{background:var(--signal);color:var(--on-signal)}button:focus-vis
 <button class="andon" id="andon" onclick="andon()">Andon · stop the line</button></header>
 <h2>Jidoka · waiting on you</h2><div id="gates"></div>
 <h2>Runs</h2><div id="runs"></div>
-<h2>Fitness ledger · which agent wins which task</h2><div class="mono muted" id="daily"></div><div id="fitness"></div>
+<h2>Fitness ledger · which agent wins which task</h2><div class="mono muted" id="daily"></div><div id="quota"></div><div id="fitness"></div>
 <h2>Memory · what the factory remembers</h2><div class="mono muted" id="memcount"></div><div id="memory"></div>
 <h2>Live ledger</h2><div id="events"></div>
 </main>
@@ -124,6 +125,7 @@ async function load() {
   document.getElementById("gates").innerHTML = s.gates.length ? s.gates.map(g => '<div class="row"><span class="mono">' + esc(g.kind) + ' · risk ' + esc(g.risk ?? "—") + '</span><span class="grow">' + esc(g.title) + (g.reasons?.length ? '<br><span class="muted">' + esc(g.reasons.join(" · ")) + '</span>' : '') + '</span><button class="primary" onclick="act(\\'' + g.id + '\\',\\'approve\\')">Approve</button><button onclick="act(\\'' + g.id + '\\',\\'reject\\')">Reject</button></div>').join("") : '<div class="empty">Nothing is waiting on you.</div>';
   document.getElementById("runs").innerHTML = s.runs.length ? s.runs.map(r => '<div class="row"><span class="mono">' + esc(r.id) + '</span><span class="grow">' + esc(r.goal) + (r.error ? '<br><span class="s-failed">' + esc(r.error) + '</span>' : '') + (r.line ? '<br><span class="muted">' + esc(r.line) + '</span>' : '') + (r.warnings.length ? '<br><span class="muted">' + esc(r.warnings.join(" · ")) + '</span>' : '') + '</span><span class="status s-' + r.status + '">' + esc(r.status) + (r.step ? " · " + esc(r.step) : "") + '</span><span class="mono muted">$' + r.costUsd.toFixed(2) + ' / $' + r.budgetUsd.toFixed(2) + (r.attempts ? ' · ' + r.attempts + ' attempt' + (r.attempts > 1 ? 's' : '') : '') + ' · ' + esc(r.driver) + '</span></div>').join("") : '<div class="empty">No runs yet. Start one with: tfab task "goal" --repo . --test "bun test tests" --tests tests</div>';
   document.getElementById("daily").textContent = "today " + s.daily.day + ": $" + s.daily.spentUsd.toFixed(2) + " of $" + s.daily.limitUsd.toFixed(2);
+  document.getElementById("quota").innerHTML = s.quota.map(q => '<div class="row mono"><span>' + esc(q.pool) + '</span><span class="grow"><span style="display:inline-block;width:160px;height:8px;border:1px solid currentColor;vertical-align:middle"><span style="display:block;height:100%;background:' + (q.limitedUntil ? 'var(--signal)' : 'currentColor') + ';width:' + (q.limitedUntil ? 100 : q.remaining === undefined ? 0 : Math.round((1 - q.remaining) * 100)) + '%"></span></span> ' + (q.limitedUntil ? 'limited until ' + esc(new Date(q.limitedUntil).toLocaleTimeString()) : q.remaining === undefined ? q.used.runs + ' run(s) this window, limit not learned yet' : Math.round(q.remaining * 100) + '% left') + '</span><span class="muted">' + (q.resetsAt ? 'resets ' + esc(new Date(q.resetsAt).toLocaleTimeString()) : '') + '</span></div>').join("");
   document.getElementById("fitness").innerHTML = s.fitness.length ? s.fitness.map(a => '<div class="row mono"><span>' + esc(a.role) + '</span><span>' + esc(a.bucket) + '</span><span class="grow">' + esc(a.arm) + '</span><span>reward ' + (a.n ? a.meanReward.toFixed(2) : "—") + ' over ' + a.n + (a.pending ? ' (+' + a.pending + ' pending)' : '') + '</span><span class="muted">$' + a.costPerTask.toFixed(2) + '/task</span></div>').join("") : '<div class="empty">No agent runs yet.</div>';
   document.getElementById("memcount").textContent = s.memory ? s.memory.count + " memories in " + s.memory.dir + (s.memory.pending.length ? " · " + s.memory.pending.length + " memory PR(s) waiting" : "") : "memory is off";
   document.getElementById("memory").innerHTML = s.memory && s.memory.pending.length ? s.memory.pending.map(m => '<div class="row"><span class="mono">' + esc(m.scope + (m.role ? ":" + m.role : "")) + '</span><span class="grow">' + esc(m.text) + '<br><span class="muted">' + esc(m.why + " · " + m.by + (m.run ? " · " + m.run : "")) + '</span></span><button class="primary" onclick="mem(\\'' + m.id + '\\',\\'accept\\')">Keep</button><button onclick="mem(\\'' + m.id + '\\',\\'reject\\')">Discard</button></div>').join("") : "";

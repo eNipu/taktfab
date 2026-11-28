@@ -122,6 +122,7 @@ bun /path/to/taktfab/src/cli.ts up
 | `approve <gate>` / `reject <gate> [reason]` | Decide a gate. A rejection's reason becomes a project memory |
 | `andon [run]` / `resume [run]` | Stop or resume one run, or the whole line |
 | `ledger [--run r] [--verify]` | Read the event log, or verify its hash chain |
+| `quota [--json]` | Each pool's window: runs and tokens used, the learned limit, when it resets |
 | `fitness [--observe] [--json]` | Which agent wins which kind of task: runs, reward, $/task. `--observe` first checks git for reverts and human edits |
 | `memory [list \| search <q> \| add <text> \| pending \| accept <id> \| reject <id> \| forget <id>]` | What the factory remembers, and memory PRs |
 | `lint` | Check `factory.yaml` against the Poka-yoke rules |
@@ -163,6 +164,19 @@ routing:
 Each task is classified into a bucket (task type / language / size, such as `bugfix/typescript/m`). The router runs Thompson sampling over the candidates' records in that bucket. Sparse buckets borrow from the role's overall record, and a candidate that isn't installed is skipped. Builder and tester must come from different model families: this is a hard rule, not a preference. The choice is saved in the run, so a resumed run keeps its agent.
 
 The record is the **Fitness Ledger**, one row per run and role, built from the event ledger. Runs from before routing count too. The reward is `accepted × (1 − human_edit_ratio) × (1 − reverted_7d)`. `tfab fitness --observe` fills in the last two from git: lines that people changed in the merged files within 7 days, and any `git revert` of the merge.
+
+### Quota: subscription windows
+
+Subscriptions are flat-rate with rolling windows, and the vendors don't say how much is left, so Taktfab estimates it. Every agent run counts towards its pool: `claude` (Claude Code), `chatgpt` (Codex, either harness), `gemini`, `local` and `api`. A window opens at the first run after the last one closed (5 hours for Claude and ChatGPT, 24 for Gemini; set `quotas.<pool>.window`).
+
+When an agent fails with a usage-limit message, Taktfab:
+
+- records `quota.limited`, with the reset time when the message gives one (`…limit reached|<time>`, "try again in 2h 10m", "resets at 3pm");
+- stops the run at once instead of spending retries, and does not count it against the agent in the Fitness Ledger;
+- learns the pool's limit: the tokens used in that window up to the limit. `quotas.<pool>.tokens` or `.runs` set it yourself;
+- keeps that pool out of routing until the window resets (PY022), and refuses to start a pinned agent from it.
+
+The router drains subscription windows first, then local models, then paid API, and steers away from a window as its last quarter runs out. `tfab quota` shows each pool, and the cockpit has a bar for each subscription.
 
 ### Security reviewer
 
@@ -222,6 +236,7 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 | PY019 | A role routed by the ledger with no candidates |
 | PY020 | Security scanning switched off, or a scanner that failed or is missing |
 | PY021 | Model-written memories allowed in without review, or a Commentator that failed |
+| PY022 | Router candidates left out because their subscription is out of quota |
 | PY003 | A memory that looks like it contains a secret (not saved) |
 
 ## Status and roadmap
@@ -236,8 +251,9 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 - The security reviewer, with the G-sec gate.
 - Codex and Gemini CLI over ACP.
 - Cortex memory in a git repo, with memory PRs, and the Commentator on a local model.
+- The quota tracker: subscription windows, learned limits and the spend order.
 
-Still to come in M1: subscription quota tracking. Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 94 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The one that uses a real local model runs only with `TF_LOCAL_MODEL=<model>`.
+Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 104 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The one that uses a real local model runs only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 

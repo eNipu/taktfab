@@ -3,17 +3,28 @@
 // a candidate must be installed, and builder and tester must come from
 // different model families (PY010). Among the rest the router maximises
 //   quality·θ − cost·(avg $ / run budget) − latency·(avg ms / timeout)
-// where θ ~ Beta(α, β) is the arm's sampled success rate.
+//                 − quota·pressure − 0.02·spend_rank
+// where θ ~ Beta(α, β) is the arm's sampled success rate, pressure grows as a
+// subscription window runs low, and spend_rank (subscription 0, local 1, API 2)
+// breaks near-ties in the spend order. Pools that are out of quota never get
+// here: the Foreman drops them first.
 //
 // Sparse buckets borrow strength from the role as a whole: the role-level
 // mean becomes a prior worth up to PRIOR_WEIGHT observations.
-import type { FitnessRow } from "./fitness";
+import type { CostSource, FitnessRow } from "./fitness";
+import { SPEND_RANK } from "./quota";
 
 export type Strategy = "bandit" | "best" | "static";
 
-export interface Objective { quality: number; cost: number; latency: number }
+export interface Objective { quality: number; cost: number; latency: number; quota?: number }
 
-export interface Candidate { arm: string; family: string }
+export interface Candidate {
+  arm: string;
+  family: string;
+  source?: CostSource;
+  /** 0..1 of the pool's window left, when known. */
+  remaining?: number;
+}
 
 export interface RouteInput {
   role: string;
@@ -27,7 +38,7 @@ export interface RouteInput {
   rand?: () => number;
 }
 
-export interface ArmScore { n: number; mean: number; alpha: number; beta: number; theta: number; score: number }
+export interface ArmScore { n: number; mean: number; alpha: number; beta: number; theta: number; score: number; pressure?: number }
 
 export interface RouteChoice { arm: string; family: string; strategy: Strategy; reason: string; scores: Record<string, ArmScore> }
 
@@ -50,10 +61,14 @@ export function route(i: RouteInput): RouteChoice {
     const theta = i.strategy === "bandit" ? sampleBeta(alpha, beta, rand) : mean;
     const cost = all.length ? sum(all.map((r) => r.costUsd)) / all.length : 0;
     const ms = all.length ? sum(all.map((r) => r.ms)) / all.length : 0;
+    // Pressure is 0 until a quarter of the window is left, then rises to 1.
+    const pressure = c.remaining === undefined ? 0 : Math.max(0, Math.min(1, (0.25 - c.remaining) / 0.25));
     const score = i.objective.quality * theta
       - i.objective.cost * (i.perRunUsd > 0 ? cost / i.perRunUsd : 0)
-      - i.objective.latency * (i.timeoutMs > 0 ? ms / i.timeoutMs : 0);
-    scores[c.arm] = { n: inBucket.length, mean: round(mean), alpha: round(alpha), beta: round(beta), theta: round(theta), score: round(score) };
+      - i.objective.latency * (i.timeoutMs > 0 ? ms / i.timeoutMs : 0)
+      - (i.objective.quota ?? 0.3) * pressure
+      - 0.02 * SPEND_RANK[c.source ?? "api"];
+    scores[c.arm] = { n: inBucket.length, mean: round(mean), alpha: round(alpha), beta: round(beta), theta: round(theta), score: round(score), ...(pressure ? { pressure: round(pressure) } : {}) };
   }
   const pick = i.strategy === "static"
     ? i.candidates[0]!

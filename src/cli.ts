@@ -12,6 +12,7 @@ import { lintConfig } from "./lint";
 import { sh } from "./proc";
 import { Commentator, findLocalModel, statusLine } from "./commentator";
 import { type Memory, projectKey, type Scope } from "./memory";
+import { quotaStatus } from "./quota";
 import { makeScanner, SCANNERS } from "./security";
 import { serve } from "./server";
 
@@ -30,6 +31,7 @@ Usage:
   tfab ledger [--run r] [--verify]  the hash-chained event ledger
   tfab fitness [--observe] [--json] which agent wins which kind of task;
                                     --observe first checks git for reverts and human edits
+  tfab quota                        subscription windows: used, learned limit, resets
   tfab memory [list|search <q>]     what the factory remembers
   tfab memory add "<text>" [--scope project|agent|org] [--role builder] [--repo .]
   tfab memory pending | accept <id> | reject <id>     memory PRs
@@ -99,6 +101,7 @@ function narrate(ledger: Ledger, run: () => string | undefined) {
       "poka.violation": C.sig(`  ✗ ${d.id}: ${d.harness} wrote outside its bay: ${(d.files ?? []).join(", ")}`),
       "run.failed": C.sig(`✗ failed at ${d.step}: ${d.error}`),
       "run.done": C.bold(`✓ done`),
+      "quota.limited": C.sig(`  ⏸ ${d.pool} usage limit${d.resetsAt ? `, resets ${new Date(d.resetsAt).toLocaleTimeString()}` : ""}`),
       "memory.recalled": C.dim(`  memory: ${d.ids?.length} for the ${d.role} (${d.tokens} tokens)`),
       "memory.written": d.duplicateOf ? C.dim(`  memory: already known (${d.duplicateOf})`) : `  memory: ${d.pending ? `memory PR ${d.id} (${d.why}) · tfab memory accept ${d.id}` : `remembered ${d.id}`} ${C.dim(`(${d.scope}, ${d.trust})`)}`,
     };
@@ -288,6 +291,22 @@ async function main() {
     for (const e of ledger.events(typeof flags.run === "string" ? flags.run : undefined)) {
       console.log(`${C.dim(String(e.seq).padStart(4))} ${C.dim(e.ts.slice(11, 19))} ${e.run.padEnd(14)} ${e.type.padEnd(16)} ${C.dim(JSON.stringify(e.data).slice(0, 110))}`);
     }
+    return;
+  }
+
+  if (cmd === "quota") {
+    const qs = quotaStatus(ledger, cfg.quotas);
+    if (flags.json) return console.log(JSON.stringify(qs, null, 2));
+    if (!qs.length) return console.log("No agent runs yet.");
+    const t = (iso?: string) => (iso ? new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—");
+    console.log(C.bold(`${"pool".padEnd(9)} ${"kind".padEnd(13)} ${"window".padStart(6)} ${"runs".padStart(5)} ${"tokens".padStart(9)} ${"limit".padStart(9)} ${"left".padStart(5)}  resets`));
+    for (const q of qs) {
+      const lim = q.limit.tokens ? `${q.limit.tokens}${q.limit.learnedFrom ? "*" : ""}` : q.limit.runs ? `${q.limit.runs} runs` : "?";
+      const left = q.remaining === undefined ? "?" : `${Math.round(q.remaining * 100)}%`;
+      const state = q.limitedUntil ? C.sig(`limited until ${t(q.limitedUntil)}`) : q.source === "subscription" ? t(q.resetsAt) : C.dim("no window");
+      console.log(`${q.pool.padEnd(9)} ${q.source.padEnd(13)} ${(Math.round(q.windowMs / 3600_000) + "h").padStart(6)} ${String(q.used.runs).padStart(5)} ${String(q.used.tokens).padStart(9)} ${lim.padStart(9)} ${left.padStart(5)}  ${state}`);
+    }
+    if (qs.some((q) => q.limit.learnedFrom)) console.log(C.dim("\n* learned from the usage at observed limits; set quotas.<pool>.tokens to override"));
     return;
   }
 

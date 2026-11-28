@@ -12,6 +12,7 @@ import { Cortex, projectKey } from "./memory";
 import type { Ledger, LedgerEvent } from "./ledger";
 import { git, gitOk, shortId, tail } from "./proc";
 import { riskScore } from "./risk";
+import { isLimited, parseReset, poolOf, quotaStatus } from "./quota";
 import { route, type RouteChoice } from "./router";
 import { changedFiles, countBySeverity, describe, makeScanner, rank, type Scanner, type SecFinding } from "./security";
 import { sanitizeUntrusted } from "./sanitize";
@@ -138,7 +139,7 @@ export class Foreman {
         try {
           r = await this.step(next, s);
         } catch (e: any) {
-          this.ledger.append(id, "run.failed", { step: next, error: String(e?.message ?? e) });
+          this.ledger.append(id, "run.failed", { step: next, error: String(e?.message ?? e), ...(e instanceof QuotaError ? { cause: "quota", pool: e.pool, until: e.until } : {}) });
           continue;
         }
         if (r === "wait" || r === "stop") return this.state(id);
@@ -324,19 +325,27 @@ export class Foreman {
     for (const role of ["tester", "builder"] as const) {
       if (!this.routed(role, s.spec)) continue;
       const other = role === "builder" ? (routes.tester?.family ?? this.pinnedFamily("tester", s.spec)) : this.pinnedFamily("builder", s.spec);
-      const installed: Array<{ arm: string; family: string }> = [];
+      const installed: Array<{ arm: string; family: string; source: string; remaining?: number }> = [];
+      const out: string[] = [];
+      const pools = new Map(quotaStatus(this.ledger, this.cfg.quotas, this.now()).map((p) => [p.pool, p]));
       for (const arm of this.cfg.roles[role]!.candidates) {
         const h = makeHarness(arm);
-        if (await h.available()) installed.push({ arm, family: h.family });
+        if (!(await h.available())) continue;
+        const { pool, source } = poolOf(h.id, h.model);
+        const q = pools.get(pool);
+        if (q?.limitedUntil) { out.push(`${arm} (${pool} until ${hhmm(q.limitedUntil)})`); continue; } // hard constraint
+        installed.push({ arm, family: h.family, source, remaining: q?.remaining });
       }
+      if (!installed.length && out.length) throw new QuotaError(`every installed ${role} candidate is out of quota: ${out.join(", ")}`, out[0]!.split(" (")[0]!);
       if (!installed.length) throw new Error(`no ${role} candidate is installed (tried ${this.cfg.roles[role]!.candidates.join(", ") || "none"}). Run \`tfab doctor\`.`);
-      let candidates = installed.filter((c) => c.family !== other);
+      if (out.length) this.ledger.append(s.id, "poka.warning", { id: "PY022", message: `out of quota, not considered for the ${role}: ${out.join(", ")}` });
+      let candidates = installed.filter((c) => c.family !== other) as typeof installed;
       if (!candidates.length) {
         candidates = installed;
         this.ledger.append(s.id, "poka.warning", { id: "PY010", message: `every installed ${role} candidate shares the model family "${other}" with the other role` });
       }
       const choice = route({
-        role, bucket, candidates, rows, strategy: this.cfg.routing.strategy, objective: this.cfg.routing.objective,
+        role, bucket, candidates: candidates as any, rows, strategy: this.cfg.routing.strategy, objective: this.cfg.routing.objective,
         perRunUsd: this.cfg.perRunUsd, timeoutMs: this.cfg.timeoutSec * 1000, rand: this.deps.rand,
       });
       this.ledger.append(s.id, "route.chosen", { role, bucket, ...choice });
@@ -594,10 +603,20 @@ export class Foreman {
   }
 
   /** Run one agent in its bay, and fail the run if it wrote anywhere else (PY018). */
+  private now(): Date { return this.deps.now?.() ?? new Date(); }
+
   private async runAgent(s: RunState, role: string, h: Harness, prompt: string, workdir: string, attempt: number): Promise<HarnessResult> {
+    const { pool } = poolOf(h.id, h.model);
+    const q = quotaStatus(this.ledger, this.cfg.quotas, this.now()).find((p) => p.pool === pool);
+    if (q?.limitedUntil) throw new QuotaError(`the ${pool} subscription is out of quota until ${hhmm(q.limitedUntil)}; ${role} ${h.id} was not started`, pool, q.limitedUntil);
     const before = new Set(await statusLines(s.spec.repo));
     const r = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000 });
     this.record(s.id, role, h, r, prompt.length, attempt);
+    if (!r.ok && isLimited(r.summary)) {
+      const resetsAt = parseReset(r.summary, this.now())?.toISOString();
+      this.ledger.append(s.id, "quota.limited", { pool, harness: h.id, role, resetsAt, message: r.summary.slice(0, 300) });
+      throw new QuotaError(`${h.id} hit the ${pool} usage limit${resetsAt ? ` (resets ${hhmm(resetsAt)})` : ""}: ${r.summary.slice(0, 200)}`, pool, resetsAt);
+    }
     const escaped = (await statusLines(s.spec.repo)).filter((l) => !before.has(l)).map((l) => l.slice(3));
     if (escaped.length) {
       this.ledger.append(s.id, "poka.violation", { id: "PY018", role, harness: h.id, files: escaped });
@@ -618,6 +637,13 @@ export class Foreman {
     });
   }
 }
+
+/** A run stopped by a usage limit, not by anything an agent did. */
+export class QuotaError extends Error {
+  constructor(message: string, public pool: string, public until?: string) { super(message); }
+}
+
+const hhmm = (iso: string) => new Date(iso).toLocaleString(undefined, { hour: "2-digit", minute: "2-digit", month: "short", day: "numeric" });
 
 // ---------- prompts ----------
 

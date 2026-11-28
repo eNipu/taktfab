@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { MemoryConfig } from "./memory";
+import type { PoolConfig } from "./quota";
 import type { Objective, Strategy } from "./router";
 import { SCANNERS, type Severity, SEVERITIES } from "./security";
 
@@ -47,6 +48,8 @@ export interface Config {
   routing: Routing;
   security: SecurityConfig;
   memory: MemoryConfig;
+  /** Per-pool quota windows and limits: claude, chatgpt, gemini. */
+  quotas: Record<string, Partial<PoolConfig>>;
   g1: "human" | "auto";
   /** Merge without asking when the risk score is below this. 0 = always ask. */
   g2AutoBelow: number;
@@ -104,10 +107,15 @@ export function normalize(raw: any, baseDir: string): Config {
     timezone: raw.factory?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
     routing: {
       strategy: (["bandit", "best", "static"].includes(raw.routing?.strategy) ? raw.routing.strategy : "bandit") as Strategy,
-      objective: { quality: 1, cost: 0.3, latency: 0.1, ...(raw.routing?.objective ?? {}) },
+      objective: { quality: 1, cost: 0.3, latency: 0.1, quota: 0.3, ...(raw.routing?.objective ?? {}) },
     },
     security: securityConfig(raw),
     memory: memoryConfig(raw, baseDir, dirname(ledgerPath)),
+    quotas: Object.fromEntries(Object.entries<any>(raw.quotas ?? {}).map(([k, v]) => [k, {
+      ...(v?.window ? { windowMs: parseDuration(v.window) * 1000 } : {}),
+      ...(v?.tokens ? { tokens: Number(v.tokens) } : {}),
+      ...(v?.runs ? { runs: Number(v.runs) } : {}),
+    }])),
     g1: raw.gates?.G1_design?.approve === "auto" ? "auto" : "human",
     g2AutoBelow,
     retries: Number(raw.verify?.retries ?? 2),

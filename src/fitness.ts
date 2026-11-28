@@ -117,7 +117,8 @@ function rowsForRun(evs: LedgerEvent[]): FitnessRow[] {
   const rows: FitnessRow[] = [];
   for (const [role, rs] of roles) {
     const last = rs.at(-1)!.data;
-    const accepted = done ? true : failed ? (blame(failed.step) === role ? false : null) : null;
+    // A usage limit is nobody's fault: the row waits for a run that finishes.
+    const accepted = done ? true : failed && failed.cause !== "quota" ? (blame(failed.step) === role ? false : null) : null;
     const her = obs ? Number(obs.humanEditRatio ?? 0) : done ? 0 : null;
     const rev = obs ? !!obs.reverted : done ? false : null;
     let reward: number | null = null;
