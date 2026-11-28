@@ -4,11 +4,13 @@
 // event in the ledger, so a run resumes exactly where it stopped.
 import { createBay, removeBay, type Bay } from "./bay";
 import type { Config } from "./config";
+import { armKey, classify, fitnessRows } from "./fitness";
 import { familyOf, type Harness, type HarnessResult, makeHarness } from "./harness";
 import { compileSpine } from "./kitting";
 import type { Ledger, LedgerEvent } from "./ledger";
 import { git, gitOk, shortId, tail } from "./proc";
 import { riskScore } from "./risk";
+import { route, type RouteChoice } from "./router";
 import { sanitizeUntrusted } from "./sanitize";
 import { checkSeal, listFiles, sealFiles, sealHash, type SealManifest } from "./seal";
 import { existsSync, readFileSync, rmSync } from "node:fs";
@@ -32,7 +34,8 @@ export type Status = "running" | "waiting" | "done" | "failed" | "stopped";
 export interface Gate {
   id: string;
   run: string;
-  kind: "G2" | "G-$";
+  /** G2 merge · G-$ run budget · G-day daily budget */
+  kind: "G2" | "G-$" | "G-day";
   status: "open" | "approved" | "rejected";
   title: string;
   risk?: number;
@@ -57,8 +60,15 @@ export interface RunState {
 
 type StepResult = Record<string, unknown> | "wait" | "stop";
 
+type Role = "tester" | "builder";
+type Routes = Partial<Record<Role, RouteChoice>>;
+
 export interface ForemanDeps {
-  harness?: (role: "tester" | "builder", spec: TaskSpec) => Harness;
+  harness?: (role: Role, spec: TaskSpec) => Harness;
+  /** Random source for the router; inject a seeded one for reproducible tests. */
+  rand?: () => number;
+  /** Clock for the daily budget. */
+  now?: () => Date;
 }
 
 export class Foreman {
@@ -81,6 +91,7 @@ export class Foreman {
     if (clean.removed.length || clean.suspicious.length) {
       this.ledger.append(id, "poka.warning", { id: "PY-SAN", message: `goal text sanitized: removed ${clean.removed.join(", ") || "nothing"}; suspicious patterns: ${clean.suspicious.length}` });
     }
+    if (this.routed("tester", spec) || this.routed("builder", spec)) return id; // the router enforces diversity in kit
     const t = this.harnessFor("tester", spec), b = this.harnessFor("builder", spec);
     if (t.family === b.family) {
       this.ledger.append(id, "poka.warning", { id: "PY010", message: `tester (${t.id}) and builder (${b.id}) share the model family "${t.family}"` });
@@ -121,6 +132,11 @@ export class Foreman {
     if (g.status !== "open") throw new Error(`gate ${gateId} is already ${g.status}`);
     this.ledger.append(g.run, "gate.approved", { gate: gateId, by });
     if (g.kind === "G-$") this.ledger.append(g.run, "budget.raised", { amountUsd: this.cfg.perRunUsd, by });
+    if (g.kind === "G-day") {
+      // Raise once per day, however many runs were waiting on it.
+      const d = this.daily();
+      if (d.spentUsd >= d.limitUsd) this.ledger.append("*", "budget.day_raised", { day: d.day, amountUsd: this.cfg.perDayUsd, by });
+    }
     return this.run(g.run);
   }
 
@@ -199,12 +215,42 @@ export class Foreman {
     }
   }
 
-  private kit(s: RunState): StepResult {
+  private async kit(s: RunState): Promise<StepResult> {
     const scope = s.spec.scope?.length ? s.spec.scope : ["."];
     const kit = compileSpine(s.spec.repo, scope);
     const scoped = scope.some((p) => p !== ".");
     const sparse = scoped ? [...new Set([...kit.sparse, s.spec.testDir])] : [];
-    return { spine: kit.spine, compiled: kit.compiled, tokens: kit.tokens, sparse };
+    const context = await classify(s.spec.goal, s.spec.repo, scope);
+    const routes = await this.routeRoles(s, context.bucket);
+    return { spine: kit.spine, compiled: kit.compiled, tokens: kit.tokens, sparse, context, routes };
+  }
+
+  /** Pick a harness for each routed role, tester first, then a builder from another family. */
+  private async routeRoles(s: RunState, bucket: string): Promise<Routes> {
+    const routes: Routes = {};
+    const rows = fitnessRows(this.ledger).filter((r) => r.run !== s.id);
+    for (const role of ["tester", "builder"] as const) {
+      if (!this.routed(role, s.spec)) continue;
+      const other = role === "builder" ? (routes.tester?.family ?? this.pinnedFamily("tester", s.spec)) : this.pinnedFamily("builder", s.spec);
+      const installed: Array<{ arm: string; family: string }> = [];
+      for (const arm of this.cfg.roles[role]!.candidates) {
+        const h = makeHarness(arm);
+        if (await h.available()) installed.push({ arm, family: h.family });
+      }
+      if (!installed.length) throw new Error(`no ${role} candidate is installed (tried ${this.cfg.roles[role]!.candidates.join(", ") || "none"}). Run \`tfab doctor\`.`);
+      let candidates = installed.filter((c) => c.family !== other);
+      if (!candidates.length) {
+        candidates = installed;
+        this.ledger.append(s.id, "poka.warning", { id: "PY010", message: `every installed ${role} candidate shares the model family "${other}" with the other role` });
+      }
+      const choice = route({
+        role, bucket, candidates, rows, strategy: this.cfg.routing.strategy, objective: this.cfg.routing.objective,
+        perRunUsd: this.cfg.perRunUsd, timeoutMs: this.cfg.timeoutSec * 1000, rand: this.deps.rand,
+      });
+      this.ledger.append(s.id, "route.chosen", { role, bucket, ...choice });
+      routes[role] = choice;
+    }
+    return routes;
   }
 
   private async bayStep(s: RunState): Promise<StepResult> {
@@ -214,8 +260,10 @@ export class Foreman {
   }
 
   private async seal(s: RunState): Promise<StepResult> {
+    const spend = this.spendCheck(s);
+    if (spend) return spend;
     const bay = await this.getBay(s);
-    const tester = this.harnessFor("tester", s.spec);
+    const tester = this.harnessFor("tester", s.spec, s.done.kit?.routes);
     const prompt = testerPrompt(s);
     const r = await this.runAgent(s, "tester", tester, prompt, bay.workdir, 1);
     if (!r.ok) throw new Error(`tester failed: ${r.summary}`);
@@ -243,18 +291,13 @@ export class Foreman {
 
   private async build(s: RunState): Promise<StepResult> {
     const bay = await this.getBay(s);
-    const builder = this.harnessFor("builder", s.spec);
+    const builder = this.harnessFor("builder", s.spec, s.done.kit?.routes);
     const manifest = s.done.seal.manifest as SealManifest;
     let notes = "";
     const tries = this.cfg.retries + 1;
     for (let attempt = 1; attempt <= tries; attempt++) {
-      const st = this.state(s.id);
-      if (st.status !== "running") return "stop";
-      if (st.costUsd >= st.budgetUsd) {
-        const open = st.gates.find((g) => g.kind === "G-$" && g.status === "open");
-        if (!open) this.openGate(s.id, "G-$", `Budget reached: $${st.costUsd.toFixed(2)} of $${st.budgetUsd.toFixed(2)}. Approve to add $${this.cfg.perRunUsd.toFixed(2)}.`);
-        return "wait";
-      }
+      const spend = this.spendCheck(s);
+      if (spend) return spend;
       const prompt = builderPrompt(s, notes);
       const r = await this.runAgent(s, "builder", builder, prompt, bay.workdir, attempt);
 
@@ -329,10 +372,56 @@ export class Foreman {
 
   // ---------- helpers ----------
 
-  private harnessFor(role: "tester" | "builder", spec: TaskSpec): Harness {
+  private routed(role: Role, spec: TaskSpec): boolean {
+    return !this.deps.harness && !spec[role] && this.cfg.roles[role]?.harness === "ledger";
+  }
+
+  private pinnedFamily(role: Role, spec: TaskSpec): string | undefined {
+    return this.routed(role, spec) ? undefined : this.harnessFor(role, spec).family;
+  }
+
+  private harnessFor(role: Role, spec: TaskSpec, routes?: Routes): Harness {
     if (this.deps.harness) return this.deps.harness(role, spec);
     const rc = this.cfg.roles[role];
+    if (this.routed(role, spec)) {
+      const arm = routes?.[role]?.arm;
+      if (!arm) throw new Error(`role ${role} is routed by the ledger but the kit step chose no harness`);
+      return makeHarness(arm);
+    }
     return makeHarness(spec[role] ?? rc?.harness ?? (role === "tester" ? "codex" : "claude-code"), rc?.model);
+  }
+
+  /** Spend for today (in the factory's time zone) against the daily limit, raises included. */
+  daily(): { day: string; spentUsd: number; limitUsd: number } {
+    const tz = this.cfg.timezone;
+    const dayOf = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+    const now = this.deps.now?.() ?? new Date();
+    const day = dayOf(now);
+    const since = new Date(now.getTime() - 48 * 3600_000).toISOString();
+    let spentUsd = 0, limitUsd = this.cfg.perDayUsd;
+    for (const e of this.ledger.eventsOfType(["harness.result", "budget.day_raised"], since)) {
+      if (e.type === "budget.day_raised") { if (e.data.day === day) limitUsd += Number(e.data.amountUsd ?? 0); }
+      else if (dayOf(new Date(e.ts)) === day) spentUsd += Number(e.data.costUsd ?? 0);
+    }
+    return { day, spentUsd, limitUsd };
+  }
+
+  /** Before any agent spends money: Andon, the run budget, then the daily budget. */
+  private spendCheck(s: RunState): "wait" | "stop" | null {
+    const st = this.state(s.id);
+    if (st.status !== "running") return "stop";
+    if (st.costUsd >= st.budgetUsd) {
+      if (!st.gates.some((g) => g.kind === "G-$" && g.status === "open")) this.openGate(s.id, "G-$", `Budget reached: $${st.costUsd.toFixed(2)} of $${st.budgetUsd.toFixed(2)}. Approve to add $${this.cfg.perRunUsd.toFixed(2)}.`);
+      return "wait";
+    }
+    const d = this.daily();
+    if (d.spentUsd >= d.limitUsd) {
+      const msg = `Daily budget reached: $${d.spentUsd.toFixed(2)} of $${d.limitUsd.toFixed(2)} on ${d.day}.`;
+      if (this.cfg.onExceed === "stop") throw new Error(msg);
+      if (!st.gates.some((g) => g.kind === "G-day" && g.status === "open")) this.openGate(s.id, "G-day", `${msg} Approve to add $${this.cfg.perDayUsd.toFixed(2)} for today.`);
+      return "wait";
+    }
+    return null;
   }
 
   private async getBay(s: RunState): Promise<Bay> {
@@ -347,7 +436,7 @@ export class Foreman {
   }
 
   private openGate(run: string, kind: Gate["kind"], title: string, risk?: number, reasons?: string[]): string {
-    const gate = shortId(kind === "G2" ? "g2" : "gb");
+    const gate = shortId(kind === "G2" ? "g2" : kind === "G-day" ? "gd" : "gb");
     this.ledger.append(run, "gate.opened", { gate, kind, title, risk, reasons });
     return gate;
   }
@@ -375,7 +464,7 @@ export class Foreman {
 
   private record(run: string, role: string, h: Harness, r: HarnessResult, promptChars: number, attempt: number) {
     this.ledger.append(run, "harness.result", {
-      role, harness: h.id, family: h.family, attempt, ok: r.ok, summary: r.summary,
+      role, harness: h.id, model: h.model, arm: armKey(h.id, h.model), family: h.family, attempt, ok: r.ok, summary: r.summary,
       costUsd: r.costUsd, tokensIn: r.tokensIn, tokensOut: r.tokensOut, ms: r.ms,
     });
     this.ledger.append(run, "lineage", {

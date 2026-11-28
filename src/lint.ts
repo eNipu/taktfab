@@ -1,7 +1,7 @@
 // Poka-yoke, layer 1: lint the factory itself. M0 covers the rules that
 // apply to factory.yaml; skill/MCP/plugin admission scans come in M1.
 import type { Config } from "./config";
-import { familyOf } from "./harness";
+import { familyOf, parseArm } from "./harness";
 
 export interface Finding {
   id: string;
@@ -16,20 +16,27 @@ export function lintConfig(cfg: Config): Finding[] {
   const out: Finding[] = [];
   const b = cfg.roles.builder, t = cfg.roles.tester;
 
-  if (b && t && familyOf(b.harness, b.model) === familyOf(t.harness, t.model)) {
+  const pinned = (r: typeof b) => r && r.harness !== "ledger";
+  if (pinned(b) && pinned(t) && familyOf(b!.harness, b!.model) === familyOf(t!.harness, t!.model)) {
     out.push({ id: "PY010", level: "warn", message: `builder and tester share the model family "${familyOf(b.harness, b.model)}"; they will share blind spots. Use different families.` });
   }
   if (!(cfg.perRunUsd > 0) || !(cfg.perDayUsd > 0)) {
     out.push({ id: "PY004", level: "error", message: "budgets.per_run_usd and budgets.per_day_usd must be positive; runs without a budget cap can loop forever." });
   }
   for (const [name, r] of Object.entries(cfg.roles)) {
+    if (r.harness === "ledger" && !r.candidates.length) {
+      out.push({ id: "PY019", level: "error", message: `role "${name}" is routed by the ledger but lists no candidates. Add roles.${name}.candidates.` });
+    }
     const web = r.tools.some((x) => WEB_TOOLS.includes(x));
     const writes = r.tools.includes("bay.full") || r.tools.some((x) => x.startsWith("repo.write"));
     if (web && writes && (name === "builder" || name === "tester")) {
       out.push({ id: "PY006", level: "error", message: `role "${name}" can read untrusted web content and write code: lethal trifecta. Remove the web tool or add a gate.` });
     }
-    if (cfg.commercial && SUBSCRIPTION_HARNESSES.has(r.harness) && !r.model?.startsWith("api:")) {
-      out.push({ id: "PY015", level: "error", message: `role "${name}" uses ${r.harness} on a consumer subscription, but factory.commercial is true. Use API keys or an enterprise plan (D5).` });
+    const arms = r.harness === "ledger" ? r.candidates.map(parseArm) : [{ harness: r.harness, model: r.model }];
+    for (const a of arms) {
+      if (cfg.commercial && SUBSCRIPTION_HARNESSES.has(a.harness) && !a.model?.startsWith("api:")) {
+        out.push({ id: "PY015", level: "error", message: `role "${name}" uses ${a.harness} on a consumer subscription, but factory.commercial is true. Use API keys or an enterprise plan (D5).` });
+      }
     }
   }
   const g4 = cfg.raw?.gates?.G4_external;

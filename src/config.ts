@@ -2,13 +2,22 @@
 // so later milestones can read them without breaking M0.
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import type { Objective, Strategy } from "./router";
 
 export type Driver = "local" | "docker" | "apple-container";
 
 export interface RoleConfig {
+  /** A harness spec, or "ledger" to let the router pick from `candidates`. */
   harness: string;
   model?: string;
+  /** Arms the router may pick for this role: "claude-code", "claude-code@sonnet", "opencode:ollama/qwen3-coder". */
+  candidates: string[];
   tools: string[];
+}
+
+export interface Routing {
+  strategy: Strategy;
+  objective: Objective;
 }
 
 export interface Config {
@@ -23,6 +32,10 @@ export interface Config {
   timeoutSec: number;
   perRunUsd: number;
   perDayUsd: number;
+  /** What happens when the daily budget is spent: open a gate, or fail the run. */
+  onExceed: "gate" | "stop";
+  timezone: string;
+  routing: Routing;
   g1: "human" | "auto";
   /** Merge without asking when the risk score is below this. 0 = always ask. */
   g2AutoBelow: number;
@@ -33,8 +46,8 @@ export interface Config {
 }
 
 const DEFAULT_ROLES: Record<string, RoleConfig> = {
-  tester: { harness: "codex", tools: ["bay.full"] },
-  builder: { harness: "claude-code", tools: ["bay.full"] },
+  tester: { harness: "codex", candidates: [], tools: ["bay.full"] },
+  builder: { harness: "claude-code", candidates: [], tools: ["bay.full"] },
 };
 
 export function normalize(raw: any, baseDir: string): Config {
@@ -53,9 +66,12 @@ export function normalize(raw: any, baseDir: string): Config {
 
   const roles: Record<string, RoleConfig> = { ...DEFAULT_ROLES };
   for (const [name, r] of Object.entries<any>(raw.roles ?? {})) {
+    const candidates: string[] = Array.isArray(r?.candidates) ? r.candidates.map(String) : [];
+    const prefersLedger = Array.isArray(r?.models?.prefer) && r.models.prefer.includes("ledger");
     roles[name] = {
-      harness: r?.harness ?? DEFAULT_ROLES[name]?.harness ?? "claude-code",
+      harness: r?.harness ?? (prefersLedger && candidates.length ? "ledger" : DEFAULT_ROLES[name]?.harness ?? "claude-code"),
       model: r?.model,
+      candidates,
       tools: Array.isArray(r?.tools) ? r.tools : [],
     };
   }
@@ -73,6 +89,12 @@ export function normalize(raw: any, baseDir: string): Config {
     timeoutSec: parseDuration(raw.runtime?.defaults?.timeout ?? "45m"),
     perRunUsd: Number(raw.budgets?.per_run_usd ?? 3),
     perDayUsd: Number(raw.budgets?.per_day_usd ?? 25),
+    onExceed: raw.budgets?.on_exceed === "stop" ? "stop" : "gate",
+    timezone: raw.factory?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+    routing: {
+      strategy: (["bandit", "best", "static"].includes(raw.routing?.strategy) ? raw.routing.strategy : "bandit") as Strategy,
+      objective: { quality: 1, cost: 0.3, latency: 0.1, ...(raw.routing?.objective ?? {}) },
+    },
     g1: raw.gates?.G1_design?.approve === "auto" ? "auto" : "human",
     g2AutoBelow,
     retries: Number(raw.verify?.retries ?? 2),

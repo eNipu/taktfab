@@ -4,6 +4,7 @@ import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs
 import { join, resolve } from "node:path";
 import { driverAvailable } from "./bay";
 import { type Config, type Driver, loadConfig } from "./config";
+import { fitnessRows, observeOutcomes, summarize } from "./fitness";
 import { Foreman, type RunState } from "./foreman";
 import { makeHarness } from "./harness";
 import { Ledger } from "./ledger";
@@ -11,7 +12,7 @@ import { lintConfig } from "./lint";
 import { sh } from "./proc";
 import { serve } from "./server";
 
-const HELP = `tfab — your AI team, on takt (M0)
+const HELP = `tfab — your AI team, on takt (M1)
 
 Usage:
   tfab init                         write factory.yaml and .taktfab/ here
@@ -24,6 +25,8 @@ Usage:
   tfab approve <gate> | reject <gate> [reason]
   tfab andon [run] | resume [run]   stop / resume one run or the whole line
   tfab ledger [--run r] [--verify]  the hash-chained event ledger
+  tfab fitness [--observe] [--json] which agent wins which kind of task;
+                                    --observe first checks git for reverts and human edits
   tfab up [--port 7070]             live cockpit on http://127.0.0.1:7070
 
 Global flags: --config <factory.yaml> --driver local|docker|apple-container`;
@@ -74,6 +77,7 @@ function narrate(ledger: Ledger, run: () => string | undefined) {
     const d = e.data;
     const line: Record<string, string> = {
       "step.started": `→ ${d.step}`,
+      "route.chosen": `  router: ${d.role} → ${d.arm} ${C.dim(`(${d.reason})`)}`,
       "seal.created": `  sealed ${d.files?.length} test file(s) · ${String(d.seal).slice(0, 10)}…`,
       "harness.result": `  ${d.role} (${d.harness}) attempt ${d.attempt}: ${d.ok ? "ok" : "error"} · $${Number(d.costUsd ?? 0).toFixed(2)} · ${Math.round(d.ms / 1000)}s`,
       "verify.result": `  verify attempt ${d.attempt}: ${d.passed ? "PASS" : "fail"} (${d.ms} ms)`,
@@ -209,6 +213,25 @@ async function main() {
     for (const e of ledger.events(typeof flags.run === "string" ? flags.run : undefined)) {
       console.log(`${C.dim(String(e.seq).padStart(4))} ${C.dim(e.ts.slice(11, 19))} ${e.run.padEnd(14)} ${e.type.padEnd(16)} ${C.dim(JSON.stringify(e.data).slice(0, 110))}`);
     }
+    return;
+  }
+
+  if (cmd === "fitness") {
+    if (flags.observe) {
+      const seen = await observeOutcomes(ledger);
+      console.log(C.dim(`observed ${seen.length} new outcome${seen.length === 1 ? "" : "s"} from git`));
+    }
+    const rows = fitnessRows(ledger);
+    if (flags.json) return console.log(JSON.stringify(rows, null, 2));
+    const sum = summarize(rows);
+    if (!sum.length) return console.log("No agent runs yet.");
+    console.log(C.bold(`${"role".padEnd(8)} ${"bucket".padEnd(28)} ${"agent".padEnd(32)} ${"runs".padStart(4)} ${"reward".padStart(6)} ${"$/task".padStart(7)} ${"time".padStart(6)}`));
+    for (const a of sum) {
+      const pending = a.pending ? C.dim(` +${a.pending} pending`) : "";
+      console.log(`${a.role.padEnd(8)} ${a.bucket.padEnd(28)} ${a.arm.padEnd(32)} ${String(a.n).padStart(4)} ${(a.n ? a.meanReward.toFixed(2) : "—").padStart(6)} ${("$" + a.costPerTask.toFixed(2)).padStart(7)} ${(Math.round(a.msPerTask / 1000) + "s").padStart(6)}${pending}`);
+    }
+    const d = foreman.daily();
+    console.log(C.dim(`\ntoday (${d.day}): $${d.spentUsd.toFixed(2)} of $${d.limitUsd.toFixed(2)} daily budget`));
     return;
   }
 

@@ -120,6 +120,7 @@ bun /path/to/taktfab/src/cli.ts up
 | `approve <gate>` / `reject <gate> [reason]` | Decide a gate |
 | `andon [run]` / `resume [run]` | Stop or resume one run, or the whole line |
 | `ledger [--run r] [--verify]` | Read the event log, or verify its hash chain |
+| `fitness [--observe] [--json]` | Which agent wins which kind of task: runs, reward, $/task. `--observe` first checks git for reverts and human edits |
 | `lint` | Check `factory.yaml` against the Poka-yoke rules |
 | `up [--port]` | Start the local cockpit |
 
@@ -132,6 +133,24 @@ bun /path/to/taktfab/src/cli.ts up
 | `opencode[:model]` | `opencode run --standalone -m <model>` | Any OpenCode model, e.g. `opencode:ollama/qwen3-coder:30b` for fully local |
 
 Override per task with `--tester` and `--builder`. If both come from the same model family, lint warns (PY010).
+
+### Routing: let the ledger choose
+
+Set a role's harness to `ledger` and list candidates, and the router picks one for each task:
+
+```yaml
+roles:
+  builder:
+    harness: ledger
+    candidates: [claude-code, claude-code@sonnet, "opencode:ollama/qwen3-coder"]
+routing:
+  strategy: bandit                                # bandit | best | static
+  objective: { quality: 1.0, cost: 0.3, latency: 0.1 }
+```
+
+Each task is classified into a bucket (task type / language / size, such as `bugfix/typescript/m`). The router runs Thompson sampling over the candidates' records in that bucket. Sparse buckets borrow from the role's overall record, and a candidate that isn't installed is skipped. Builder and tester must come from different model families: this is a hard rule, not a preference. The choice is saved in the run, so a resumed run keeps its agent.
+
+The record is the **Fitness Ledger**, one row per run and role, built from the event ledger. Runs from before routing count too. The reward is `accepted × (1 − human_edit_ratio) × (1 − reverted_7d)`. `tfab fitness --observe` fills in the last two from git: lines that people changed in the merged files within 7 days, and any `git revert` of the merge.
 
 ### Safety rules (Poka-yoke)
 
@@ -146,17 +165,19 @@ Override per task with `--tester` and `--builder`. If both come from the same mo
 | PY016 | The unsandboxed `local` driver |
 | PY017 | A tester that writes outside the test folder (reverted) |
 | PY018 | Any agent that writes outside its bay (run fails) |
+| PY019 | A role routed by the ledger with no candidates |
 
 ## Status and roadmap
 
-**M0 (this release)** runs one task end to end: kit, bay, seal, build, gate and merge, with the ledger, Andon, the CLI and a local cockpit. It has 28 tests, including the whole loop with scripted agents, and has run with real agents.
+**M0** runs one task end to end: kit, bay, seal, build, gate and merge, with the ledger, Andon, the CLI and a local cockpit, and has run with real agents.
 
-Known limits, by design for M0:
+**M1 (in progress)** adds learning. Done so far: the Fitness Ledger, the task classifier, the Thompson-sampling router with the diversity rule, late-outcome observation, and the daily budget (a G-day gate, or `budgets.on_exceed: stop`). Still to come in M1: Codex and Gemini CLI over ACP, subscription quota tracking, Cortex memory with a local Commentator, and the security reviewer (Semgrep, Gitleaks, OSV-Scanner, Trivy). There are 44 tests.
+
+Known limits:
 
 - Agent CLIs run on the host inside the bay clone and rely on their own sandbox modes. Only test runs happen inside the Docker or Apple `container` bay. M1 moves agents into the bay image.
 - The Docker and Apple `container` drivers are implemented but not yet tested.
 - "Merge" is a local `git merge`; there are no hosted pull requests yet.
-- Only the per-run budget is enforced, not the daily one.
 - Failed runs keep their bay in `.taktfab/bays/` for inspection; there is no cleanup command yet.
 
 **Next:** agents inside sandboxes, a native harness, a token router across vendors, an MCP gateway, a fitness ledger that learns which agent wins which kind of task, per-agent memory, an emergency lane for critical CVEs, and the full Gemba floor view. See [BLUEPRINT.md](BLUEPRINT.md) and [docs/workstreams.md](docs/workstreams.md).

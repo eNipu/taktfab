@@ -81,9 +81,9 @@ roles:
     tools: [repo.read, web.search, diagram, memory.org, memory.project]
     autonomy: L0
   builder:
-    harness: claude-code                    # M0: fixed harness; M1: the ledger chooses
+    harness: ledger                         # the Fitness Ledger router picks one of the candidates per task
+    candidates: [claude-code, "opencode:ollama/qwen3-coder"]   # "harness@model" pins a model, e.g. claude-code@sonnet
     replicas: 2
-    models: { prefer: [ledger] }            # let the Fitness Ledger choose
     tools: [bay.full, mirror, router]
     autonomy: L2
   tester:

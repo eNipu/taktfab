@@ -64,6 +64,11 @@ export class Ledger {
     return rows.map((r) => ({ ...r, data: JSON.parse(r.data) }));
   }
 
+  eventsOfType(types: string[], sinceTs = ""): LedgerEvent[] {
+    const rows = this.db.query(`SELECT * FROM events WHERE type IN (${types.map(() => "?").join(",")}) AND ts >= ? ORDER BY seq`).all(...types, sinceTs) as any[];
+    return rows.map((r) => ({ ...r, data: JSON.parse(r.data) }));
+  }
+
   runs(): string[] {
     return (this.db.query("SELECT run FROM events WHERE type = 'task.created' ORDER BY seq").all() as any[]).map((r) => r.run);
   }

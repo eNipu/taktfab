@@ -1,5 +1,5 @@
 // Harnesses: the agents that do the work. Every harness implements one small
-// contract; the ledger (M1) learns which one wins each kind of task.
+// contract; the router (src/router.ts) learns which one wins each kind of task.
 //
 // M0 adapters:
 //   claude-code       `claude -p` headless, file-edit tools only, own subscription login
@@ -30,6 +30,7 @@ export interface HarnessResult {
 export interface Harness {
   id: string;
   family: string;
+  model?: string;
   available(): Promise<boolean>;
   run(task: HarnessTask): Promise<HarnessResult>;
 }
@@ -73,7 +74,7 @@ const has = async (bin: string) => (await sh(["sh", "-c", `command -v ${bin}`]))
 class ClaudeCode implements Harness {
   id = "claude-code";
   family = "anthropic";
-  constructor(private model?: string) {}
+  constructor(public model?: string) {}
   available() { return has("claude"); }
   async run(t: HarnessTask): Promise<HarnessResult> {
     const args = ["claude", "-p", t.prompt, "--output-format", "json", "--permission-mode", "acceptEdits",
@@ -96,7 +97,7 @@ class ClaudeCode implements Harness {
 class Codex implements Harness {
   id = "codex";
   family = "openai";
-  constructor(private model?: string) {}
+  constructor(public model?: string) {}
   available() { return has("codex"); }
   async run(t: HarnessTask): Promise<HarnessResult> {
     const args = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check"];
@@ -111,7 +112,7 @@ class Codex implements Harness {
 class OpenCode implements Harness {
   id: string;
   family: string;
-  constructor(private model?: string) {
+  constructor(public model?: string) {
     this.id = model ? `opencode:${model}` : "opencode";
     this.family = familyOf("opencode", model);
   }
@@ -156,7 +157,14 @@ export class Scripted implements Harness {
 const scripted = new Map<string, Scripted>();
 export function registerScripted(h: Scripted) { scripted.set(h.id, h); }
 
+/** "claude-code@sonnet" → harness claude-code, model sonnet. */
+export function parseArm(arm: string): { harness: string; model?: string } {
+  const at = arm.indexOf("@");
+  return at > 0 ? { harness: arm.slice(0, at), model: arm.slice(at + 1) } : { harness: arm };
+}
+
 export function makeHarness(spec: string, model?: string): Harness {
+  if (spec.includes("@") && !model) ({ harness: spec, model } = parseArm(spec));
   if (spec.startsWith("scripted:")) {
     const h = scripted.get(spec);
     if (!h) throw new Error(`scripted harness "${spec}" is not registered`);
@@ -165,5 +173,5 @@ export function makeHarness(spec: string, model?: string): Harness {
   if (spec === "claude-code") return new ClaudeCode(model);
   if (spec === "codex") return new Codex(model);
   if (spec === "opencode" || spec.startsWith("opencode:")) return new OpenCode(model ?? (spec.split(":").slice(1).join(":") || undefined));
-  throw new Error(`unknown harness "${spec}" (M0 supports claude-code, codex, opencode[:model])`);
+  throw new Error(`unknown harness "${spec}" (supported: claude-code, codex, opencode[:model], scripted:<name>)`);
 }

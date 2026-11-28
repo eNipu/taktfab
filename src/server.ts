@@ -2,6 +2,7 @@
 // Binds to 127.0.0.1 only. POSTs require an `X-Taktfab: 1` header, which a
 // cross-site form cannot send, so other websites cannot approve gates.
 import type { Config } from "./config";
+import { fitnessRows, summarize } from "./fitness";
 import type { Foreman } from "./foreman";
 
 export function serve(foreman: Foreman, cfg: Config, port = 7070) {
@@ -19,7 +20,7 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070) {
           id: r.id, goal: r.spec.goal, status: r.status, step: r.current, costUsd: r.costUsd, budgetUsd: r.budgetUsd,
           attempts: r.done.build?.attempts ?? null, warnings: r.warnings, error: r.error, driver: r.done.bay?.driver ?? cfg.driver,
         }));
-        return json({ name: cfg.name, runs, gates: foreman.openGates(), audit: foreman.ledger.verify(), events: foreman.ledger.events().slice(-40).reverse() });
+        return json({ name: cfg.name, runs, gates: foreman.openGates(), audit: foreman.ledger.verify(), daily: foreman.daily(), fitness: summarize(fitnessRows(foreman.ledger)), events: foreman.ledger.events().slice(-40).reverse() });
       },
       "/api/events": (req) => {
         let last = foreman.ledger.events().at(-1)?.seq ?? 0;
@@ -90,6 +91,7 @@ button.andon.on{background:var(--signal);color:var(--on-signal)}button:focus-vis
 <button class="andon" id="andon" onclick="andon()">Andon · stop the line</button></header>
 <h2>Jidoka · waiting on you</h2><div id="gates"></div>
 <h2>Runs</h2><div id="runs"></div>
+<h2>Fitness ledger · which agent wins which task</h2><div class="mono muted" id="daily"></div><div id="fitness"></div>
 <h2>Live ledger</h2><div id="events"></div>
 </main>
 <script>
@@ -102,6 +104,8 @@ async function load() {
   const a = document.getElementById("andon"); a.classList.toggle("on", stopped); a.textContent = stopped ? "Resume the line" : "Andon · stop the line";
   document.getElementById("gates").innerHTML = s.gates.length ? s.gates.map(g => '<div class="row"><span class="mono">' + esc(g.kind) + ' · risk ' + esc(g.risk ?? "—") + '</span><span class="grow">' + esc(g.title) + (g.reasons?.length ? '<br><span class="muted">' + esc(g.reasons.join(" · ")) + '</span>' : '') + '</span><button class="primary" onclick="act(\\'' + g.id + '\\',\\'approve\\')">Approve</button><button onclick="act(\\'' + g.id + '\\',\\'reject\\')">Reject</button></div>').join("") : '<div class="empty">Nothing is waiting on you.</div>';
   document.getElementById("runs").innerHTML = s.runs.length ? s.runs.map(r => '<div class="row"><span class="mono">' + esc(r.id) + '</span><span class="grow">' + esc(r.goal) + (r.error ? '<br><span class="s-failed">' + esc(r.error) + '</span>' : '') + (r.warnings.length ? '<br><span class="muted">' + esc(r.warnings.join(" · ")) + '</span>' : '') + '</span><span class="status s-' + r.status + '">' + esc(r.status) + (r.step ? " · " + esc(r.step) : "") + '</span><span class="mono muted">$' + r.costUsd.toFixed(2) + ' / $' + r.budgetUsd.toFixed(2) + (r.attempts ? ' · ' + r.attempts + ' attempt' + (r.attempts > 1 ? 's' : '') : '') + ' · ' + esc(r.driver) + '</span></div>').join("") : '<div class="empty">No runs yet. Start one with: tfab task "goal" --repo . --test "bun test tests" --tests tests</div>';
+  document.getElementById("daily").textContent = "today " + s.daily.day + ": $" + s.daily.spentUsd.toFixed(2) + " of $" + s.daily.limitUsd.toFixed(2);
+  document.getElementById("fitness").innerHTML = s.fitness.length ? s.fitness.map(a => '<div class="row mono"><span>' + esc(a.role) + '</span><span>' + esc(a.bucket) + '</span><span class="grow">' + esc(a.arm) + '</span><span>reward ' + (a.n ? a.meanReward.toFixed(2) : "—") + ' over ' + a.n + (a.pending ? ' (+' + a.pending + ' pending)' : '') + '</span><span class="muted">$' + a.costPerTask.toFixed(2) + '/task</span></div>').join("") : '<div class="empty">No agent runs yet.</div>';
   document.getElementById("events").innerHTML = s.events.map(e => '<div class="row mono"><span class="muted">' + esc(e.ts.slice(11, 19)) + '</span><span>' + esc(e.run) + '</span><span>' + esc(e.type) + '</span><span class="muted grow">' + esc(JSON.stringify(e.data).slice(0, 140)) + '</span></div>').join("");
 }
 async function act(id, action) { await fetch("/api/gates/" + id + "/" + action, { method: "POST", headers: { "X-Taktfab": "1" } }); setTimeout(load, 300); }
