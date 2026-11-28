@@ -325,11 +325,13 @@ Upstream tools appear as `<server>__<tool>`. Each call is recorded as `mcp.call`
 - Runtime guards: a tool policy, secret redaction in the ledger, and scope checks.
 - The MCP gateway: admission scan, pins, per-role servers, and every call in the ledger.
 
-Left in M1, each waiting on something only a person can do:
+All of M1 is built. Three pieces have only been tested against stand-ins, because using them for real needs a person to install or sign in:
 
-- **Mem0: trying it.** The adapter is built and tested against a fake Mem0 server. It needs a Mem0 server installed (Python) before it can run for real.
-- **Claude Code over ACP: trying it.** The `claude-acp` harness is built and tested against a fake ACP agent. It needs `@agentclientprotocol/claude-agent-acp` installed before it can run for real.
-- **Agents inside the bay image: trying it.** Built, and an ACP agent was run in a real container in the tests. To use it for real, someone has to build `taktfab/agents:local` (`docker/agents.Dockerfile`, which downloads the CLIs) and sign each CLI in through `runtime.agents.mounts`.
+- **Mem0**: tested against a fake Mem0 server. A real one needs a Mem0 server installed (Python).
+- **Claude Code over ACP** (`claude-acp`): tested against a fake ACP agent. It needs `npm install -g @agentclientprotocol/claude-agent-acp`.
+- **Agents in containers**: an ACP agent ran in a real container in the tests. For real agents, build `taktfab/agents:local` from `docker/agents.Dockerfile` (it downloads the CLIs) and mount each CLI's signed-in folder.
+
+Codex and Gemini over ACP need `codex login` and a first `gemini` sign-in before they can do real work.
 
 Cognee and the Kaizen night shift are M2. There are 156 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
 
