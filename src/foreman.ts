@@ -11,6 +11,7 @@ import type { Ledger, LedgerEvent } from "./ledger";
 import { git, gitOk, shortId, tail } from "./proc";
 import { riskScore } from "./risk";
 import { route, type RouteChoice } from "./router";
+import { changedFiles, countBySeverity, describe, makeScanner, rank, type Scanner, type SecFinding } from "./security";
 import { sanitizeUntrusted } from "./sanitize";
 import { checkSeal, listFiles, sealFiles, sealHash, type SealManifest } from "./seal";
 import { existsSync, readFileSync, rmSync } from "node:fs";
@@ -27,15 +28,15 @@ export interface TaskSpec {
   builder?: string;
 }
 
-export const STEPS = ["kit", "bay", "seal", "build", "gate", "merge"] as const;
+export const STEPS = ["kit", "bay", "seal", "build", "scan", "gate", "merge"] as const;
 export type Step = (typeof STEPS)[number];
 export type Status = "running" | "waiting" | "done" | "failed" | "stopped";
 
 export interface Gate {
   id: string;
   run: string;
-  /** G2 merge · G-$ run budget · G-day daily budget */
-  kind: "G2" | "G-$" | "G-day";
+  /** G2 merge · G-$ run budget · G-day daily budget · G-sec security finding */
+  kind: "G2" | "G-$" | "G-day" | "G-sec";
   status: "open" | "approved" | "rejected";
   title: string;
   risk?: number;
@@ -69,6 +70,8 @@ export interface ForemanDeps {
   rand?: () => number;
   /** Clock for the daily budget. */
   now?: () => Date;
+  /** Security scanners; defaults to the ones in `security.scanners`. */
+  scanners?: Scanner[];
 }
 
 export class Foreman {
@@ -144,7 +147,8 @@ export class Foreman {
     const g = this.findGate(gateId);
     if (g.status !== "open") throw new Error(`gate ${gateId} is already ${g.status}`);
     this.ledger.append(g.run, "gate.rejected", { gate: gateId, by, reason });
-    this.ledger.append(g.run, "run.failed", { step: g.kind === "G2" ? "gate" : "build", error: `rejected at ${g.kind}${reason ? `: ${reason}` : ""}` });
+    const step = g.kind === "G2" ? "gate" : g.kind === "G-sec" ? "scan" : "build";
+    this.ledger.append(g.run, "run.failed", { step, error: `rejected at ${g.kind}${reason ? `: ${reason}` : ""}` });
     return this.state(g.run);
   }
 
@@ -210,6 +214,7 @@ export class Foreman {
       case "bay": return this.bayStep(s);
       case "seal": return this.seal(s);
       case "build": return this.build(s);
+      case "scan": return this.scan(s);
       case "gate": return this.gate(s);
       case "merge": return this.merge(s);
     }
@@ -325,6 +330,57 @@ export class Foreman {
     throw new Error(`sealed tests still failing after ${tries} attempts`);
   }
 
+  /** The security reviewer: scan what this change adds; block at G-sec on serious findings. */
+  private async scan(s: RunState): Promise<StepResult> {
+    const existing = s.gates.find((g) => g.kind === "G-sec");
+    if (existing?.status === "open") return "wait";
+    if (existing?.status === "rejected") throw new Error("rejected at G-sec");
+    const prior = this.ledger.events(s.id).filter((e) => e.type === "scan.result");
+    if (existing?.status === "approved") {
+      const findings = prior.flatMap((e) => e.data.findings ?? []) as SecFinding[];
+      return { counts: countBySeverity(findings), blocking: findings.filter((f) => this.blocks(f)).length, approvedBy: existing.by };
+    }
+
+    const bay = await this.getBay(s);
+    const files = await changedFiles(bay.workdir, s.base);
+    const scanners = this.deps.scanners ?? this.cfg.security.scanners.map(makeScanner);
+    const findings: SecFinding[] = [];
+    const ran: Record<string, string> = {};
+    for (const sc of scanners) {
+      if (!(await sc.available())) {
+        ran[sc.id] = "not installed";
+        this.ledger.append(s.id, "scan.result", { scanner: sc.id, skipped: "not installed", findings: [] });
+        continue;
+      }
+      const t0 = performance.now();
+      try {
+        const out = await sc.scan({ dir: bay.workdir, base: s.base, files, timeoutMs: this.cfg.timeoutSec * 1000, semgrepConfig: this.cfg.security.semgrepConfig });
+        findings.push(...out.findings);
+        ran[sc.id] = `${out.findings.length} finding${out.findings.length === 1 ? "" : "s"}${out.note ? `; ${out.note}` : ""}`;
+        this.ledger.append(s.id, "scan.result", { scanner: sc.id, findings: out.findings, note: out.note, ms: Math.round(performance.now() - t0) });
+      } catch (e: any) {
+        // A scanner that crashes is a finding about the scan, not a pass.
+        ran[sc.id] = `error: ${String(e?.message ?? e).slice(0, 200)}`;
+        this.ledger.append(s.id, "scan.result", { scanner: sc.id, error: ran[sc.id], findings: [] });
+        this.ledger.append(s.id, "poka.warning", { id: "PY020", message: `${sc.id} failed, so this change was not fully scanned: ${ran[sc.id]}` });
+      }
+    }
+    if (scanners.length && Object.values(ran).every((v) => v === "not installed")) {
+      this.ledger.append(s.id, "poka.warning", { id: "PY020", message: `no security scanner is installed (${scanners.map((x) => x.id).join(", ")}); this change was not scanned. Run \`tfab doctor\`.` });
+    }
+    const blocking = findings.filter((f) => this.blocks(f)).sort((a, b) => rank(b.severity) - rank(a.severity));
+    if (blocking.length) {
+      const title = `${blocking.length} security finding${blocking.length === 1 ? "" : "s"} at or above ${this.cfg.security.blockAt} in "${s.spec.goal.slice(0, 50)}"`;
+      this.openGate(s.id, "G-sec", title, undefined, blocking.slice(0, 5).map(describe));
+      return "wait";
+    }
+    return { counts: countBySeverity(findings), blocking: 0, files: files.length, scanners: ran };
+  }
+
+  private blocks(f: SecFinding): boolean {
+    return rank(f.severity) >= rank(this.cfg.security.blockAt);
+  }
+
   private async gate(s: RunState): Promise<StepResult> {
     const existing = s.gates.find((g) => g.kind === "G2");
     if (existing?.status === "approved") return { risk: existing.risk, approvedBy: existing.by };
@@ -339,6 +395,7 @@ export class Foreman {
       newDependencies: await newDependencies(bay.workdir, s.base),
       externalEffect: false,
       testCoverageOfDiff: (s.done.seal?.files?.length ?? 0) > 0 ? 0.7 : 0.2,
+      securityFindings: (s.done.scan?.counts?.medium ?? 0) + (s.done.scan?.blocking ?? 0),
     });
     const title = `Merge "${s.spec.goal.slice(0, 60)}" (${files.length} files, risk ${risk.score})`;
     const gate = this.openGate(s.id, "G2", title, risk.score, risk.reasons);
@@ -436,7 +493,7 @@ export class Foreman {
   }
 
   private openGate(run: string, kind: Gate["kind"], title: string, risk?: number, reasons?: string[]): string {
-    const gate = shortId(kind === "G2" ? "g2" : kind === "G-day" ? "gd" : "gb");
+    const gate = shortId({ G2: "g2", "G-day": "gd", "G-sec": "gs", "G-$": "gb" }[kind]);
     this.ledger.append(run, "gate.opened", { gate, kind, title, risk, reasons });
     return gate;
   }

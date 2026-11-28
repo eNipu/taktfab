@@ -71,7 +71,9 @@ flowchart LR
     K["kit<br/><sub>compile the AGENTS.md spine</sub>"] --> B["bay<br/><sub>throwaway clone or sandbox</sub>"]
     B --> S["seal<br/><sub>tester writes tests, hash-sealed</sub>"]
     S --> D["build<br/><sub>builder implements, tests verify, retries</sub>"]
-    D --> G{"gate<br/><sub>risk score</sub>"}
+    D --> C["scan<br/><sub>secrets, SAST, new CVEs, IaC</sub>"]
+    C --> G{"gate<br/><sub>risk score</sub>"}
+    C -. serious finding .-> Y(["security gate"])
     G -- low risk --> M[merge]
     G -- high risk --> H(["you approve or reject"]) --> M
     D -. budget spent .-> X(["budget gate"])
@@ -152,6 +154,19 @@ Each task is classified into a bucket (task type / language / size, such as `bug
 
 The record is the **Fitness Ledger**, one row per run and role, built from the event ledger. Runs from before routing count too. The reward is `accepted × (1 − human_edit_ratio) × (1 − reverted_7d)`. `tfab fitness --observe` fills in the last two from git: lines that people changed in the merged files within 7 days, and any `git revert` of the merge.
 
+### Security reviewer
+
+After the build passes, the `scan` step looks only at what the change adds:
+
+| Scanner | Checks | Scope |
+|---|---|---|
+| `gitleaks` | Secrets | The run's own commits; secrets are redacted and never reach the ledger |
+| `semgrep` | Code (SAST), rules from `security.semgrep_config` (default `p/default`) | Changed files |
+| `osv-scanner` | Known vulnerabilities | Changed lockfiles, minus vulnerabilities the base already had |
+| `trivy` | Infrastructure misconfiguration | Changed Dockerfiles, Terraform, YAML |
+
+A finding at or above `security.block_at` (default `high`, or the threshold in `gates.G_sec.when`) stops the line at the **G-sec** gate. Rejecting it fails the run and counts against the builder in the Fitness Ledger. Smaller findings raise the merge risk score. A scanner that isn't installed is skipped; `tfab doctor` lists them. A scanner that crashes raises PY020 rather than passing silently. By default, the scanners are the ones listed in `roles.security.tools`.
+
 ### Safety rules (Poka-yoke)
 
 | Rule | Catches |
@@ -166,12 +181,20 @@ The record is the **Fitness Ledger**, one row per run and role, built from the e
 | PY017 | A tester that writes outside the test folder (reverted) |
 | PY018 | Any agent that writes outside its bay (run fails) |
 | PY019 | A role routed by the ledger with no candidates |
+| PY020 | Security scanning switched off, or a scanner that failed or is missing |
 
 ## Status and roadmap
 
 **M0** runs one task end to end: kit, bay, seal, build, gate and merge, with the ledger, Andon, the CLI and a local cockpit, and has run with real agents.
 
-**M1 (in progress)** adds learning. Done so far: the Fitness Ledger, the task classifier, the Thompson-sampling router with the diversity rule, late-outcome observation, and the daily budget (a G-day gate, or `budgets.on_exceed: stop`). Still to come in M1: Codex and Gemini CLI over ACP, subscription quota tracking, Cortex memory with a local Commentator, and the security reviewer (Semgrep, Gitleaks, OSV-Scanner, Trivy). There are 44 tests.
+**M1 (in progress)** adds learning. Done so far:
+
+- The Fitness Ledger, the task classifier and late-outcome observation.
+- The Thompson-sampling router, with the diversity rule.
+- The daily budget: a G-day gate, or `budgets.on_exceed: stop`.
+- The security reviewer, with the G-sec gate.
+
+Still to come in M1: Codex and Gemini CLI over ACP, subscription quota tracking, and Cortex memory with a local Commentator. There are 60 tests; the ones that use real gitleaks and osv-scanner run only where those are installed.
 
 Known limits:
 

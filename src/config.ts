@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { Objective, Strategy } from "./router";
+import { SCANNERS, type Severity, SEVERITIES } from "./security";
 
 export type Driver = "local" | "docker" | "apple-container";
 
@@ -18,6 +19,13 @@ export interface RoleConfig {
 export interface Routing {
   strategy: Strategy;
   objective: Objective;
+}
+
+export interface SecurityConfig {
+  scanners: string[];
+  /** Findings at or above this severity open the G-sec gate. */
+  blockAt: Severity;
+  semgrepConfig: string;
 }
 
 export interface Config {
@@ -36,6 +44,7 @@ export interface Config {
   onExceed: "gate" | "stop";
   timezone: string;
   routing: Routing;
+  security: SecurityConfig;
   g1: "human" | "auto";
   /** Merge without asking when the risk score is below this. 0 = always ask. */
   g2AutoBelow: number;
@@ -95,6 +104,7 @@ export function normalize(raw: any, baseDir: string): Config {
       strategy: (["bandit", "best", "static"].includes(raw.routing?.strategy) ? raw.routing.strategy : "bandit") as Strategy,
       objective: { quality: 1, cost: 0.3, latency: 0.1, ...(raw.routing?.objective ?? {}) },
     },
+    security: securityConfig(raw),
     g1: raw.gates?.G1_design?.approve === "auto" ? "auto" : "human",
     g2AutoBelow,
     retries: Number(raw.verify?.retries ?? 2),
@@ -110,6 +120,16 @@ export function loadConfig(path = "factory.yaml"): Config {
   if (!existsSync(full)) return normalize({}, baseDir);
   const raw = Bun.YAML.parse(readFileSync(full, "utf8"));
   return normalize(raw, baseDir);
+}
+
+function securityConfig(raw: any): SecurityConfig {
+  const known = (xs: unknown) => (Array.isArray(xs) ? xs.map(String).filter((x) => (SCANNERS as readonly string[]).includes(x)) : undefined);
+  const scanners = Array.isArray(raw.security?.scanners)
+    ? known(raw.security.scanners)!
+    : known(raw.roles?.security?.tools) ?? [...SCANNERS];
+  const fromGate = /severity\s*>=\s*(\w+)/.exec(String(raw.gates?.G_sec?.when ?? ""))?.[1];
+  const b = String(raw.security?.block_at ?? fromGate ?? "high").toLowerCase() as Severity;
+  return { scanners, blockAt: SEVERITIES.includes(b) ? b : "high", semgrepConfig: raw.security?.semgrep_config ?? "p/default" };
 }
 
 function parseDuration(s: string | number): number {

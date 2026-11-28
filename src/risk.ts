@@ -9,6 +9,8 @@ export interface RiskInput {
   /** 0..1, share of the diff covered by tests. Unknown → 0.5. */
   testCoverageOfDiff?: number;
   crossFamilyDisagreement?: boolean;
+  /** Medium findings, plus serious ones a human already waved through at G-sec. */
+  securityFindings?: number;
 }
 
 export const SENSITIVE = [
@@ -30,6 +32,7 @@ export function riskScore(i: RiskInput): { score: number; reasons: string[] } {
   const cov = i.testCoverageOfDiff ?? 0.5;
   score += 10 * (1 - cov);
   if (cov < 0.5) reasons.push("diff is poorly covered by tests");
+  if (i.securityFindings) { score += Math.min(15, 5 * i.securityFindings); reasons.push(`${i.securityFindings} security finding${i.securityFindings === 1 ? "" : "s"}`); }
   if (i.crossFamilyDisagreement) { score += 5; reasons.push("reviewers from different model families disagree"); }
   return { score: Math.round(score), reasons };
 }

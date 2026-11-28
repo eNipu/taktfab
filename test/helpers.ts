@@ -41,6 +41,7 @@ export function testConfig(overrides: any = {}) {
     budgets: { per_run_usd: 3, per_day_usd: 25 },
     gates: { G2_merge: { when: "risk < 30" } },
     verify: { retries: 2 },
+    security: { scanners: [] },
     ...overrides,
   }, state);
 }

@@ -139,10 +139,11 @@ function rowsForRun(evs: LedgerEvent[]): FitnessRow[] {
   return rows;
 }
 
-/** Which role a failure at this step is charged to. Kit, bay and merge failures are nobody's (null). */
+/** Which role a failure at this step is charged to. Kit, bay and merge failures are nobody's (null).
+ *  A change blocked by the security reviewer is the builder's. */
 function blame(step: string): string | null {
   if (step === "seal") return "tester";
-  if (step === "build" || step === "gate") return "builder";
+  if (step === "build" || step === "scan" || step === "gate") return "builder";
   return null;
 }
 

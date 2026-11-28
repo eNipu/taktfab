@@ -50,6 +50,9 @@ export function lintConfig(cfg: Config): Finding[] {
       out.push({ id: "PY012", level: "error", message: `reaction "when ${r.when} → ${r.do}" sends outbound without G4.` });
     }
   }
+  if (!cfg.security.scanners.length) {
+    out.push({ id: "PY020", level: "warn", message: "security.scanners is empty: changes merge without a security scan." });
+  }
   if (cfg.driver === "local") {
     out.push({ id: "PY016", level: "warn", message: 'runtime.driver is "local": agents edit a local clone on this machine with no sandbox. Use docker or apple-container for real work.' });
   }

@@ -10,6 +10,7 @@ import { makeHarness } from "./harness";
 import { Ledger } from "./ledger";
 import { lintConfig } from "./lint";
 import { sh } from "./proc";
+import { makeScanner, SCANNERS } from "./security";
 import { serve } from "./server";
 
 const HELP = `tfab — your AI team, on takt (M1)
@@ -81,6 +82,7 @@ function narrate(ledger: Ledger, run: () => string | undefined) {
       "seal.created": `  sealed ${d.files?.length} test file(s) · ${String(d.seal).slice(0, 10)}…`,
       "harness.result": `  ${d.role} (${d.harness}) attempt ${d.attempt}: ${d.ok ? "ok" : "error"} · $${Number(d.costUsd ?? 0).toFixed(2)} · ${Math.round(d.ms / 1000)}s`,
       "verify.result": `  verify attempt ${d.attempt}: ${d.passed ? "PASS" : "fail"} (${d.ms} ms)`,
+      "scan.result": d.skipped ? C.dim(`  ${d.scanner}: ${d.skipped}`) : d.error ? C.sig(`  ${d.scanner}: ${d.error}`) : `  ${d.scanner}: ${d.findings?.length ?? 0} finding(s)${d.note ? C.dim(` · ${d.note}`) : ""}`,
       "seal.broken": C.sig(`  ✗ seal broken: ${d.files?.join(", ")}`),
       "gate.opened": C.sig(`  ⏸ ${d.kind} gate: ${d.title}`),
       "gate.approved": `  ✓ gate approved by ${d.by}`,
@@ -131,6 +133,11 @@ async function main() {
       const j: any = await r.json();
       console.log(`  ✓ ollama · ${(j.models ?? []).map((m: any) => m.name).join(", ") || "no models pulled"}`);
     } catch { console.log(`  ○ ollama ${C.dim("not running (ollama serve)")}`); }
+    console.log(C.bold("Security scanners"));
+    for (const id of SCANNERS) {
+      const ok = await makeScanner(id).available();
+      console.log(`  ${ok ? "✓" : "○"} ${id.padEnd(16)}${cfg.security.scanners.includes(id) ? "" : C.dim("  (not enabled)")}`);
+    }
     const git = await sh(["git", "--version"]);
     console.log(C.bold("Tools"));
     console.log(`  ${git.code === 0 ? "✓" : "○"} ${git.stdout.trim() || "git missing"}`);
