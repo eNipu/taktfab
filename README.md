@@ -34,7 +34,7 @@ AI coding agents are fast, but you can't leave them alone: they grade their own 
 - **Andon.** One command stops a single run or the whole line, and `resume` picks up exactly where it stopped.
 - **A ledger you can audit.** Every step, model call and decision is an event in a hash-chained SQLite ledger. Runs survive crashes, and `tfab ledger --verify` detects any edit to history.
 - **Least context, by construction.** Agents get only the `AGENTS.md` instructions on the path from the repo root to their task, and a sparse checkout of the folders they need.
-- **Agents stay in their bay.** Each run works in a throwaway clone of your repo, optionally inside Docker or an Apple `container` VM. If any agent writes into your real checkout, the run fails and names the files.
+- **Agents stay in their bay.** Each run works in a throwaway clone of your repo, optionally inside a smolvm microVM, Docker or an Apple `container` VM. If any agent writes into your real checkout, the run fails and names the files.
 - **Bring your own agents.** Claude Code, Codex and OpenCode (including local models through Ollama) plug in today, using your own logins. Zero runtime dependencies: just Bun.
 
 ## See it run
@@ -113,6 +113,17 @@ bun /path/to/taktfab/src/cli.ts up
 
 `init` writes a `factory.yaml` and ignores `.taktfab/`. `doctor` shows which sandboxes, agents and local models are available. `up` opens a live cockpit at http://127.0.0.1:7070 with runs, open gates, an Andon button and the event feed.
 
+### Sandboxes: smolvm
+
+`runtime.driver: smolvm` puts each bay in its own [smolvm](https://github.com/smol-machines/smolvm) microVM: a real VM with its own Linux kernel (Hypervisor.framework on Apple silicon, KVM on Linux), with no Docker daemon. Install it with `brew install smol-machines/tap/smolvm`.
+
+- The clone is mounted at `/work`. Tests and other checks run there with `smolvm machine exec`; a machine is ready in about a second once its image is cached. Files written inside belong to you on the host.
+- Network is off by default (`runtime.defaults.network: none`). `open` allows any host. `egress-allowlist` allows only the hostnames in `runtime.defaults.egress_allow` (`*.example.com` patterns work), which smolvm enforces itself. Names such as `router` that are not hostnames are ignored, so a list without hostnames means no network.
+- The machine `tf-<run>` is deleted with the bay; a resumed run finds the one it started.
+- With `runtime.agents.in_bay: true`, each agent call runs in a throwaway microVM (`smolvm machine run -i`). `runtime.agents.allow_hosts` limits where agents can connect, for example `[api.anthropic.com]`: everything else is refused. Variables in `runtime.agents.env` go in with `--secret-env`, not on the command line.
+- smolvm mounts folders only, not single files. Lint flags a file in `runtime.agents.mounts` (PY016).
+- Images come from a registry, or from a `docker save` archive: `docker save taktfab/agents:local -o agents.tar`, then `runtime.agents.image: ./agents.tar`.
+
 ### Agents in containers
 
 With `runtime.agents.in_bay: true` and the docker or apple-container driver, every agent CLI runs in its own container (`docker run --rm -i`) from `runtime.agents.image`, instead of on your machine:
@@ -156,7 +167,7 @@ Over [ACP](https://agentclientprotocol.com), Taktfab is the client, so the bay's
 
 - File reads and writes are served only inside the bay, never in `.git`, and symlinks out are followed and refused.
 - Permission requests are granted only for reading and editing inside the bay. Shell commands, network access and anything outside the bay are refused, and each refusal is listed in the run's summary.
-- No full-access mode, and none of the MCP servers or plugins from your own `~/.codex` or `~/.gemini` config: a bay agent cannot reach your browser, your DNS or your cloud account through them.
+- No full-access mode, and none of the MCP servers, plugins, skills or hooks from your own `~/.codex`, `~/.gemini` or `~/.claude` config: a bay agent cannot reach your browser, your DNS or your cloud account through them.
 - When an agent reports which model it used, that model and its family go into the ledger.
 
 ### Routing: let the ledger choose
@@ -340,16 +351,16 @@ All of M1 is built. **The memory index** ran against a real Cognee 1.6.11 server
 
 Codex and Gemini over ACP need `codex login` and a first `gemini` sign-in before they can do real work.
 
-The Cognee project graph and the Kaizen night shift are M2. There are 163 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`, and the real Cognee one only with `TF_COGNEE_URL=<url>`.
+The Cognee project graph and the Kaizen night shift are M2. There are 170 tests. The smolvm ones run where smolvm is installed and `oven/bun:1` is in its image cache. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`, and the real Cognee one only with `TF_COGNEE_URL=<url>`.
 
 Known limits:
 
-- By default, agent CLIs run on the host inside the bay clone and rely on their own sandbox modes. With `runtime.agents.in_bay: true` and the docker or apple-container driver, each agent runs in its own container instead (see below); that needs the agent image built and each CLI signed in.
-- The Docker and Apple `container` drivers are implemented but not yet tested.
+- By default, agent CLIs run on the host inside the bay clone and rely on their own sandbox modes. With `runtime.agents.in_bay: true` and the smolvm, docker or apple-container driver, each agent runs in its own container instead (see below); that needs the agent image built and each CLI signed in.
+- The smolvm driver is tested on real microVMs: a bay, an ACP agent in its own machine, and the whole Foreman loop. The Docker driver runs agents in a real container in the tests; full Docker and Apple `container` runs are not yet tested.
 - "Merge" is a local `git merge`; there are no hosted pull requests yet.
 - Failed runs keep their bay in `.taktfab/bays/` for inspection; there is no cleanup command yet.
 
-**Next (M2):** agents inside sandboxes, a native harness, a token router across vendors, Replay Bench and champion/challenger routing, the Cognee project graph and the Kaizen night shift, Patch Pilot for critical CVEs, and the full Gemba floor view. See [BLUEPRINT.md](BLUEPRINT.md) and [docs/workstreams.md](docs/workstreams.md).
+**Next (M2):** a native harness, a token router across vendors, Replay Bench and champion/challenger routing, the Cognee project graph and the Kaizen night shift, Patch Pilot for critical CVEs, and the full Gemba floor view. See [BLUEPRINT.md](BLUEPRINT.md) and [docs/workstreams.md](docs/workstreams.md).
 
 ## The vocabulary
 

@@ -15,7 +15,7 @@ queue:
   driver: inproc                            # swarm: nats://nats:4222
 
 runtime:
-  driver: apple-container                   # docker-sandbox | microsandbox | firecracker | gvisor | kata | e2b
+  driver: apple-container                   # or smolvm (a microVM per bay), docker, local
   defaults:
     cpu: 2
     memory: 2Gi
@@ -33,6 +33,7 @@ runtime:
     image: taktfab/agents:local             # docker build -f docker/agents.Dockerfile -t taktfab/agents:local .
     network: bridge                         # agents must reach their vendor; the test container stays offline
     mounts: []                              # credentials you signed in to, e.g. "~/.codex:/root/.codex"
+    allow_hosts: []                         # smolvm only: the hosts agents may reach, e.g. [api.anthropic.com]; empty: any
 
 # ---------- Switchboard ----------
 providers:

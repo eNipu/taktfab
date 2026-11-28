@@ -7,6 +7,8 @@
 //   local            clone on this machine, no isolation (development and tests only)
 //   docker           clone mounted into a container with --network none
 //   apple-container  clone mounted into an Apple `container` VM
+//   smolvm           clone mounted into a smolvm microVM (libkrun: Hypervisor.framework
+//                    on macOS, KVM on Linux), its own kernel, network off
 // Verification commands run inside the bay. M0 limitation: agent CLIs run on
 // the host inside the bay clone and rely on their own sandbox modes; M1 moves
 // harnesses into the bay image.
@@ -34,10 +36,18 @@ export interface BayOpts {
   sparse?: string[];
   image?: string;
   network?: string;
+  /** Hostnames a bay on network "egress-allowlist" may reach (smolvm enforces it). */
+  egressAllow?: string[];
 }
 
 export async function driverAvailable(driver: Driver): Promise<{ ok: boolean; detail: string }> {
   if (driver === "local") return { ok: true, detail: "local clone, no isolation" };
+  if (driver === "smolvm") {
+    const r = await sh(["smolvm", "--version"], { timeoutMs: 8000 });
+    if (r.code !== 0) return { ok: false, detail: "smolvm is not installed (brew install smol-machines/tap/smolvm)" };
+    if (process.platform === "linux" && !existsSync("/dev/kvm")) return { ok: false, detail: "smolvm needs /dev/kvm on Linux" };
+    return { ok: true, detail: r.stdout.trim() };
+  }
   if (driver === "docker") {
     const r = await sh(["docker", "info", "--format", "{{.ServerVersion}}"], { timeoutMs: 8000 });
     return r.code === 0 && r.stdout.trim() ? { ok: true, detail: `docker ${r.stdout.trim()}` } : { ok: false, detail: "Docker daemon is not running (start Docker Desktop or OrbStack)" };
@@ -62,7 +72,7 @@ async function prepareClone(o: BayOpts): Promise<{ path: string; branch: string 
 }
 
 export interface AgentContainer {
-  cli: "docker" | "container";
+  cli: "docker" | "container" | "smolvm";
   image: string;
   /** Agents must reach their vendor: "bridge" by default. The test container stays on --network none. */
   network: string;
@@ -70,6 +80,8 @@ export interface AgentContainer {
   mounts: string[];
   /** Environment variables passed through by name. */
   env: string[];
+  /** smolvm only: the hosts the agent may reach. Empty means open egress (on network "bridge"). */
+  allowHosts?: string[];
 }
 
 /**
@@ -79,6 +91,18 @@ export interface AgentContainer {
 export function agentWrap(c: AgentContainer, workdir: string, extraMounts: string[] = []): (cmd: string[]) => string[] {
   const home = process.env.HOME ?? "";
   const expand = (m: string) => (m.startsWith("~/") ? home + m.slice(1) : m);
+  if (c.cli === "smolvm") {
+    // One throwaway microVM per agent call (`machine run` removes it on exit).
+    // Secrets go in by name (--secret-env), never on the command line.
+    const net = c.network === "none" ? [] : c.allowHosts?.length ? c.allowHosts.flatMap((h) => ["--allow-host", h]) : ["--net"];
+    return (cmd) => [
+      "smolvm", "machine", "run", "-i", ...net, "--image", c.image,
+      "-v", `${workdir}:${workdir}`, "-w", workdir,
+      ...[...c.mounts, ...extraMounts].flatMap((m) => ["-v", expand(m)]),
+      ...c.env.flatMap((e) => ["--secret-env", `${e}=${e}`]),
+      "--", ...cmd,
+    ];
+  }
   return (cmd) => [
     c.cli, "run", "--rm", "-i", "--network", c.network,
     "-v", `${workdir}:${workdir}`, "-w", workdir,
@@ -102,8 +126,9 @@ export async function createBay(o: BayOpts): Promise<Bay> {
       destroy: async () => removeBay(path),
     };
   }
-  const cli = o.driver === "docker" ? "docker" : "container";
   const name = `tf-${o.runId}`.toLowerCase();
+  if (o.driver === "smolvm") return smolvmBay(o, name, path, branch);
+  const cli = o.driver === "docker" ? "docker" : "container";
   const running = (await sh([cli, "inspect", name], { timeoutMs: 8000 })).code === 0;
   if (!running) {
     const args = [cli, "run", "-d", "--name", name];
@@ -118,6 +143,37 @@ export async function createBay(o: BayOpts): Promise<Bay> {
     destroy: async () => {
       if (cli === "docker") await sh(["docker", "rm", "-f", name]);
       else { await sh(["container", "stop", name]); await sh(["container", "delete", name]); }
+      removeBay(path);
+    },
+  };
+}
+
+/** smolvm network flags: "open" is any host, "egress-allowlist" only the hostnames given, anything else none. */
+export function smolvmNet(network: string, allow: string[]): string[] {
+  if (network === "open") return ["--net"];
+  if (network !== "egress-allowlist") return [];
+  return allow.filter((h) => /^[a-z0-9*][a-z0-9.*-]*\.[a-z]{2,}$/i.test(h)) // real hostnames, not names like "router"
+    .flatMap((h) => (h.includes("*") ? ["--allow-host-pattern", h] : ["--allow-host", h]));
+}
+
+/** A smolvm microVM with the clone at /work. Network is off unless runtime.defaults.network says otherwise. */
+async function smolvmBay(o: BayOpts, name: string, path: string, branch: string): Promise<Bay> {
+  const vm = (sub: string, ...args: string[]) => ["smolvm", "machine", sub, "--name", name, ...args];
+  const status = await sh(vm("status"), { timeoutMs: 15_000 });
+  if (status.code !== 0) { // not there yet
+    const net = smolvmNet(o.network ?? "none", o.egressAllow ?? []);
+    const c = await sh([...vm("create"), "--image", o.image ?? "oven/bun:1", "-v", `${path}:/work`, "-w", "/work", ...net], { timeoutMs: 60_000 });
+    if (c.code !== 0) throw new Error(`could not create smolvm bay: ${(c.stderr || c.stdout).trim()}`);
+  }
+  if (!/: running/.test(status.stdout)) { // created or stopped: boot it (pulls the image the first time)
+    const r = await sh(vm("start"), { timeoutMs: 300_000 });
+    if (r.code !== 0) throw new Error(`could not start smolvm bay: ${(r.stderr || r.stdout).trim()}`);
+  }
+  return {
+    id: o.runId, driver: "smolvm", isolated: true, workdir: path, branch,
+    exec: (command, timeoutMs) => sh([...vm("exec"), "-w", "/work", "--", "sh", "-lc", command], { timeoutMs }),
+    destroy: async () => {
+      await sh([...vm("delete"), "--force"], { timeoutMs: 60_000 });
       removeBay(path);
     },
   };

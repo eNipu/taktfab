@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { driverAvailable } from "./bay";
-import { type Config, type Driver, loadConfig } from "./config";
+import { type Config, DRIVERS, type Driver, loadConfig } from "./config";
 import { fitnessRows, observeOutcomes, summarize } from "./fitness";
 import { Foreman, type RunState } from "./foreman";
 import { makeHarness } from "./harness";
@@ -43,7 +43,7 @@ Usage:
   tfab memory reindex               rebuild the memory index (Mem0) from the git repo
   tfab up [--port 7070]             live cockpit on http://127.0.0.1:7070
 
-Global flags: --config <factory.yaml> --driver local|docker|apple-container`;
+Global flags: --config <factory.yaml> --driver local|docker|apple-container|smolvm`;
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -125,7 +125,7 @@ async function main() {
     else {
       const example = join(import.meta.dir, "..", "factory.example.yaml");
       writeFileSync(target, existsSync(example) ? readFileSync(example, "utf8").replace("driver: apple-container", "driver: local") : "factory:\n  name: my-factory\nruntime:\n  driver: local\n");
-      console.log(`wrote ${target} (runtime.driver: local, switch to docker or apple-container for isolation)`);
+      console.log(`wrote ${target} (runtime.driver: local, switch to smolvm, docker or apple-container for isolation)`);
     }
     if (existsSync(".git")) {
       const gi = existsSync(".gitignore") ? readFileSync(".gitignore", "utf8") : "";
@@ -137,7 +137,7 @@ async function main() {
   if (cmd === "doctor") {
     const { cfg } = await open(flags);
     console.log(C.bold("Sandboxes"));
-    for (const d of ["local", "docker", "apple-container"] as Driver[]) {
+    for (const d of DRIVERS) {
       const a = await driverAvailable(d);
       console.log(`  ${a.ok ? "✓" : "○"} ${d.padEnd(16)} ${C.dim(a.detail)}${d === cfg.driver ? C.bold("  ← configured") : ""}`);
     }

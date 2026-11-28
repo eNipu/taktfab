@@ -8,7 +8,8 @@ import type { PoolConfig } from "./quota";
 import type { Objective, Strategy } from "./router";
 import { SCANNERS, type Severity, SEVERITIES } from "./security";
 
-export type Driver = "local" | "docker" | "apple-container";
+export type Driver = "local" | "docker" | "apple-container" | "smolvm";
+export const DRIVERS: Driver[] = ["local", "docker", "apple-container", "smolvm"];
 
 export interface RoleConfig {
   /** A harness spec, or "ledger" to let the router pick from `candidates`. */
@@ -44,6 +45,8 @@ export interface Config {
   driver: Driver;
   image: string;
   network: string;
+  /** runtime.defaults.egress_allow: hostnames a bay on network "egress-allowlist" may reach. */
+  egressAllow: string[];
   timeoutSec: number;
   perRunUsd: number;
   perDayUsd: number;
@@ -53,8 +56,8 @@ export interface Config {
   routing: Routing;
   security: SecurityConfig;
   memory: MemoryConfig;
-  /** Agent CLIs in their own container (driver docker or apple-container), not on the host. */
-  agents: { inBay: boolean; image: string; network: string; mounts: string[]; env: string[] };
+  /** Agent CLIs in their own container or microVM (any driver but local), not on the host. */
+  agents: { inBay: boolean; image: string; network: string; mounts: string[]; env: string[]; allowHosts: string[] };
   /** The repo map in each prompt: tokens for ranked files, and for the index of the rest. 0 switches it off. */
   kitting: { mapTokens: number; indexTokens: number; requestContext: boolean };
   /** MCP servers the gateway may offer, with the roles allowed to use them. */
@@ -108,9 +111,10 @@ export function normalize(raw: any, baseDir: string): Config {
     baseDir,
     stateDir: dirname(ledgerPath),
     ledgerPath,
-    driver: ["local", "docker", "apple-container"].includes(driver) ? driver : "local",
+    driver: DRIVERS.includes(driver) ? driver : "local",
     image: raw.runtime?.image ?? "oven/bun:1",
     network: raw.runtime?.defaults?.network ?? "none",
+    egressAllow: Array.isArray(raw.runtime?.defaults?.egress_allow) ? raw.runtime.defaults.egress_allow.map(String) : [],
     timeoutSec: parseDuration(raw.runtime?.defaults?.timeout ?? "45m"),
     perRunUsd: Number(raw.budgets?.per_run_usd ?? 3),
     perDayUsd: Number(raw.budgets?.per_day_usd ?? 25),
@@ -129,6 +133,8 @@ export function normalize(raw: any, baseDir: string): Config {
       network: String(raw.runtime?.agents?.network ?? "bridge"),
       mounts: Array.isArray(raw.runtime?.agents?.mounts) ? raw.runtime.agents.mounts.map(String) : [],
       env: Array.isArray(raw.runtime?.agents?.env) ? raw.runtime.agents.env.map(String) : [],
+      // smolvm only: the hosts an agent may reach (its vendor's API); empty means open egress.
+      allowHosts: Array.isArray(raw.runtime?.agents?.allow_hosts) ? raw.runtime.agents.allow_hosts.map(String) : [],
     },
     mcpServers: Object.entries<any>(raw.mcp?.servers ?? {}).filter(([, v]) => v?.command).map(([name, v]) => ({
       name, command: String(v.command), args: Array.isArray(v.args) ? v.args.map(String) : [], env: v.env, pin: v.pin,

@@ -708,7 +708,7 @@ export class Foreman {
     if (have) return have;
     const bay = await createBay({
       driver: this.cfg.driver, repo: s.spec.repo, stateDir: this.cfg.stateDir, runId: s.id, base: s.base,
-      sparse: s.done.kit?.sparse ?? [], image: this.cfg.image, network: this.cfg.network,
+      sparse: s.done.kit?.sparse ?? [], image: this.cfg.image, network: this.cfg.network, egressAllow: this.cfg.egressAllow,
     });
     this.bays.set(s.id, bay);
     return bay;
@@ -752,7 +752,7 @@ export class Foreman {
     const rules = toolRules(this.cfg.raw);
     const policy = rules.length ? (q: { kind?: string; title?: string; paths: string[] }) => decide(rules, { role, ...q })?.decision : undefined;
     const wrap = inBay
-      ? agentWrap({ cli: this.cfg.driver === "docker" ? "docker" : "container", ...this.cfg.agents }, workdir, [`${taktfab}:${taktfab}:ro`, `${dirname(log)}:${dirname(log)}`])
+      ? agentWrap({ cli: this.cfg.driver === "docker" ? "docker" : this.cfg.driver === "smolvm" ? "smolvm" : "container", ...this.cfg.agents }, workdir, [`${taktfab}:${taktfab}:ro`, `${dirname(log)}:${dirname(log)}`])
       : undefined;
     if (inBay && attempt === 1) this.ledger.append(s.id, "agent.container", { role, harness: h.id, image: this.cfg.agents.image, network: this.cfg.agents.network });
     const r0 = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000, context, policy, wrap });
