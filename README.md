@@ -121,7 +121,8 @@ bun /path/to/taktfab/src/cli.ts up
 | `status` | Runs, their step, cost, open gates and the Commentator's status line |
 | `approve <gate>` / `reject <gate> [reason]` | Decide a gate. A rejection's reason becomes a project memory |
 | `andon [run]` / `resume [run]` | Stop or resume one run, or the whole line |
-| `ledger [--run r] [--verify]` | Read the event log, or verify its hash chain |
+| `ledger [--run r] [--verify] [--jsonl]` | Read the event log, verify its hash chain, or export it as JSONL |
+| `flow [--days 30] [--json]` | Where your data went: sources → agents → destinations, with data labels |
 | `quota [--json]` | Each pool's window: runs and tokens used, the learned limit, when it resets |
 | `fitness [--observe] [--json]` | Which agent wins which kind of task: runs, reward, $/task. `--observe` first checks git for reverts and human edits |
 | `memory [list \| search <q> \| add <text> \| pending \| accept <id> \| reject <id> \| forget <id>]` | What the factory remembers, and memory PRs |
@@ -175,6 +176,10 @@ Two kinds of rule decide which agents may see a repository, and the Foreman appl
 - `data.labels` marks paths (`"customers/**": pii`). A run whose scope can see a labelled file is tainted with that label, and `data.policy.<label>.only` (or a `run.read` reaction with `route::local_only`) limits it.
 
 `only` lists what may run: a kind of cost (`local`, `subscription`, `api`), a quota pool (`claude`, `chatgpt`, `gemini`), a model family (`anthropic`, `qwen`, ...) or a harness. Several rules intersect. The router leaves out every candidate a rule forbids. A pinned agent that a rule forbids fails the run at the kit step with PY023, without being started. The ledger records the labels on the run and on every lineage record. Lessons from a tainted run stay in that project's memory.
+
+### Data flow: where your data went
+
+Every agent call writes a lineage record: the destination, bytes out, tokens, data labels and what the prompt was made of (the task, compiled instructions, the repo map, memories). `tfab flow` folds the last 30 days into source → agent → destination links. The cockpit draws them as a Sankey diagram, with any link that carried labelled data (such as `pii`) in the signal colour. The ledger is a hash chain: `tfab ledger --verify` checks it, and `tfab ledger --jsonl` exports it for an auditor.
 
 ### Quota: subscription windows
 
@@ -276,8 +281,9 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 - Triage of security findings: dedupe, and a local model's advice on the gate.
 - Kitting: a scored repo map under a token budget that learns from what agents used, and `request_context`.
 - The cascade: a failed attempt goes to the next routed candidate.
+- The data-flow view: `tfab flow` and a Sankey in the cockpit, plus JSONL export of the ledger.
 
-Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 130 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
+Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 132 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 

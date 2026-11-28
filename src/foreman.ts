@@ -13,6 +13,7 @@ import type { Ledger, LedgerEvent } from "./ledger";
 import { git, gitOk, shortId, tail } from "./proc";
 import { riskScore } from "./risk";
 import { isLimited, parseReset, poolOf, quotaStatus } from "./quota";
+import { promptSources } from "./flow";
 import { buildRepoMap, kitUsage, usefulness } from "./repomap";
 import { allows, type Residency, residencyFor } from "./residency";
 import { apply, dedupe, triage, triageNote, type Triaged } from "./triage";
@@ -719,7 +720,7 @@ export class Foreman {
     }
     const r = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000, context });
     this.ingestRequests(s.id, role, log);
-    this.record(s.id, role, h, r, prompt.length, attempt, s.done.kit?.residency?.labels ?? []);
+    this.record(s.id, role, h, r, prompt.length, attempt, s.done.kit?.residency?.labels ?? [], promptSources(prompt.length, s.done.kit, role));
     if (!r.ok && isLimited(r.summary)) {
       const resetsAt = parseReset(r.summary, this.now())?.toISOString();
       this.ledger.append(s.id, "quota.limited", { pool, harness: h.id, role, resetsAt, message: r.summary.slice(0, 300) });
@@ -733,7 +734,7 @@ export class Foreman {
     return r;
   }
 
-  private record(run: string, role: string, h: Harness, r: HarnessResult, promptChars: number, attempt: number, labels: string[] = []) {
+  private record(run: string, role: string, h: Harness, r: HarnessResult, promptChars: number, attempt: number, labels: string[] = [], sources?: Record<string, number>) {
     this.ledger.append(run, "harness.result", {
       ...(r.touched?.length ? { touched: r.touched.slice(0, 200) } : {}),
       role, harness: h.id, model: h.model ?? r.model, arm: armKey(h.id, h.model), family: !h.model && r.model ? familyOf(h.id, r.model) : h.family,
@@ -742,7 +743,7 @@ export class Foreman {
     });
     this.ledger.append(run, "lineage", {
       role, harness: h.id, destination: r.destination, bytesOut: promptChars,
-      tokensIn: r.tokensIn, tokensOut: r.tokensOut, labels: ["code", ...labels], policy: "allowed",
+      tokensIn: r.tokensIn, tokensOut: r.tokensOut, labels: ["code", ...labels], policy: "allowed", ...(sources ? { sources } : {}),
     });
   }
 }

@@ -12,6 +12,7 @@ import { lintConfig } from "./lint";
 import { sh } from "./proc";
 import { Commentator, findLocalModel, statusLine } from "./commentator";
 import { type Memory, projectKey, type Scope } from "./memory";
+import { dataFlow } from "./flow";
 import { quotaStatus } from "./quota";
 import { makeScanner, SCANNERS } from "./security";
 import { serve } from "./server";
@@ -28,10 +29,11 @@ Usage:
   tfab status [run]                 runs and open gates
   tfab approve <gate> | reject <gate> [reason]
   tfab andon [run] | resume [run]   stop / resume one run or the whole line
-  tfab ledger [--run r] [--verify]  the hash-chained event ledger
+  tfab ledger [--run r] [--verify] [--jsonl]   the hash-chained event ledger (--jsonl exports it)
   tfab fitness [--observe] [--json] which agent wins which kind of task;
                                     --observe first checks git for reverts and human edits
   tfab quota                        subscription windows: used, learned limit, resets
+  tfab flow [--days 30] [--json]    where your data went: sources → agents → destinations
   tfab memory [list|search <q>]     what the factory remembers
   tfab memory add "<text>" [--scope project|agent|org] [--role builder] [--repo .]
   tfab memory pending | accept <id> | reject <id>     memory PRs
@@ -288,8 +290,23 @@ async function main() {
       if (!v.ok) process.exitCode = 1;
       return;
     }
-    for (const e of ledger.events(typeof flags.run === "string" ? flags.run : undefined)) {
+    const evs = ledger.events(typeof flags.run === "string" ? flags.run : undefined);
+    if (flags.jsonl) { for (const e of evs) console.log(JSON.stringify(e)); return; }
+    for (const e of evs) {
       console.log(`${C.dim(String(e.seq).padStart(4))} ${C.dim(e.ts.slice(11, 19))} ${e.run.padEnd(14)} ${e.type.padEnd(16)} ${C.dim(JSON.stringify(e.data).slice(0, 110))}`);
+    }
+    return;
+  }
+
+  if (cmd === "flow") {
+    const fl = dataFlow(ledger, Number(typeof flags.days === "string" ? flags.days : 30));
+    if (flags.json) return console.log(JSON.stringify(fl, null, 2));
+    if (!fl.calls) return console.log("No agent calls yet.");
+    const kb = (b: number) => (b >= 1024 ? `${(b / 1024).toFixed(1)} KB` : `${b} B`);
+    console.log(C.bold(`${fl.calls} agent calls since ${fl.since.slice(0, 10)}, ${kb(fl.totalBytes)} sent`));
+    for (const l of fl.links) {
+      const lab = l.labels.filter((x) => x !== "code");
+      console.log(`  ${l.from.padEnd(28)} → ${l.to.padEnd(44)} ${kb(l.bytes).padStart(9)}${l.tokens ? C.dim(` · ${l.tokens} tokens`) : ""}${lab.length ? C.sig(`  [${lab.join(", ")}]`) : ""}`);
     }
     return;
   }

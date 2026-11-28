@@ -5,6 +5,7 @@ import { Commentator } from "./commentator";
 import type { Config } from "./config";
 import { statusLine } from "./commentator";
 import { fitnessRows, summarize } from "./fitness";
+import { dataFlow } from "./flow";
 import { quotaStatus } from "./quota";
 import type { Foreman } from "./foreman";
 
@@ -27,7 +28,7 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
         const memory = foreman.cortex
           ? { count: foreman.cortex.all().length, dir: foreman.cortex.cfg.dir, pending: (await foreman.cortex.pending()).map((p) => ({ id: p.id, scope: p.memory.scope, role: p.memory.role, text: p.memory.text, why: p.why, by: p.memory.provenance.by, run: p.memory.provenance.run })) }
           : null;
-        return json({ name: cfg.name, runs, gates: foreman.openGates(), audit: foreman.ledger.verify(), daily: foreman.daily(), quota: quotaStatus(foreman.ledger, cfg.quotas).filter((q) => q.source === "subscription"), fitness: summarize(fitnessRows(foreman.ledger)), memory, events: foreman.ledger.events().slice(-40).reverse() });
+        return json({ name: cfg.name, runs, gates: foreman.openGates(), audit: foreman.ledger.verify(), daily: foreman.daily(), quota: quotaStatus(foreman.ledger, cfg.quotas).filter((q) => q.source === "subscription"), flow: dataFlow(foreman.ledger), fitness: summarize(fitnessRows(foreman.ledger)), memory, events: foreman.ledger.events().slice(-40).reverse() });
       },
       "/api/memory/:id/:action": {
         POST: async (req) => {
@@ -112,6 +113,7 @@ button.andon.on{background:var(--signal);color:var(--on-signal)}button:focus-vis
 <h2>Runs</h2><div id="runs"></div>
 <h2>Fitness ledger · which agent wins which task</h2><div class="mono muted" id="daily"></div><div id="quota"></div><div id="fitness"></div>
 <h2>Memory · what the factory remembers</h2><div class="mono muted" id="memcount"></div><div id="memory"></div>
+<h2>Data flow · where your data went (30 days)</h2><div class="mono muted" id="flowsum"></div><div id="flow"></div>
 <h2>Live ledger</h2><div id="events"></div>
 </main>
 <script>
@@ -129,7 +131,34 @@ async function load() {
   document.getElementById("fitness").innerHTML = s.fitness.length ? s.fitness.map(a => '<div class="row mono"><span>' + esc(a.role) + '</span><span>' + esc(a.bucket) + '</span><span class="grow">' + esc(a.arm) + '</span><span>reward ' + (a.n ? a.meanReward.toFixed(2) : "—") + ' over ' + a.n + (a.pending ? ' (+' + a.pending + ' pending)' : '') + '</span><span class="muted">$' + a.costPerTask.toFixed(2) + '/task</span></div>').join("") : '<div class="empty">No agent runs yet.</div>';
   document.getElementById("memcount").textContent = s.memory ? s.memory.count + " memories in " + s.memory.dir + (s.memory.pending.length ? " · " + s.memory.pending.length + " memory PR(s) waiting" : "") : "memory is off";
   document.getElementById("memory").innerHTML = s.memory && s.memory.pending.length ? s.memory.pending.map(m => '<div class="row"><span class="mono">' + esc(m.scope + (m.role ? ":" + m.role : "")) + '</span><span class="grow">' + esc(m.text) + '<br><span class="muted">' + esc(m.why + " · " + m.by + (m.run ? " · " + m.run : "")) + '</span></span><button class="primary" onclick="mem(\\'' + m.id + '\\',\\'accept\\')">Keep</button><button onclick="mem(\\'' + m.id + '\\',\\'reject\\')">Discard</button></div>').join("") : "";
+  document.getElementById("flowsum").textContent = s.flow.calls ? s.flow.calls + " agent calls · " + Math.round(s.flow.totalBytes / 1024) + " KB sent · labelled links in signal colour" : "";
+  document.getElementById("flow").innerHTML = sankey(s.flow);
   document.getElementById("events").innerHTML = s.events.map(e => '<div class="row mono"><span class="muted">' + esc(e.ts.slice(11, 19)) + '</span><span>' + esc(e.run) + '</span><span>' + esc(e.type) + '</span><span class="muted grow">' + esc(JSON.stringify(e.data).slice(0, 140)) + '</span></div>').join("");
+}
+function sankey(fl) {
+  if (!fl.calls) return '<div class="empty">No agent calls yet.</div>';
+  const W = 760, H = 260, NW = 10, PAD = 8, LABEL = 250; // the right column's labels sit outside it
+  const agents = new Set(fl.links.filter(l => ["task","instructions","repo map","memory"].includes(l.from)).map(l => l.to));
+  const col = n => ["task","instructions","repo map","memory"].includes(n) ? 0 : agents.has(n) ? 1 : 2;
+  const nodes = {}; for (const l of fl.links) for (const n of [l.from, l.to]) nodes[n] = nodes[n] || { n, c: col(n), in: 0, out: 0 };
+  for (const l of fl.links) { nodes[l.from].out += l.bytes; nodes[l.to].in += l.bytes; }
+  const cols = [0,1,2].map(c => Object.values(nodes).filter(x => x.c === c).sort((a,b) => Math.max(b.in,b.out) - Math.max(a.in,a.out)));
+  const scale = Math.min(...cols.filter(c => c.length).map(c => (H - PAD * (c.length - 1)) / c.reduce((a,x) => a + Math.max(x.in, x.out), 0)));
+  const X = [0, (W - LABEL - NW) / 2, W - LABEL - NW];
+  cols.forEach((c, i) => { let y = 0; for (const x of c) { x.x = X[i]; x.y = y; x.h = Math.max(2, Math.max(x.in, x.out) * scale); x.oy = y; x.iy = y; y += x.h + PAD; } });
+  let svg = '<svg viewBox="-4 -4 ' + (W + 8) + ' ' + (H + 8) + '" style="width:100%;max-width:' + W + 'px;height:auto;overflow:visible" role="img" aria-label="data flow">';
+  for (const l of fl.links) {
+    const a = nodes[l.from], b = nodes[l.to], w = Math.max(1, l.bytes * scale);
+    const y0 = a.oy + w / 2, y1 = b.iy + w / 2; a.oy += w; b.iy += w;
+    const x0 = a.x + NW, x1 = b.x, mx = (x0 + x1) / 2;
+    const hot = l.labels.some(x => x !== "code");
+    svg += '<path d="M' + x0 + ',' + y0 + ' C' + mx + ',' + y0 + ' ' + mx + ',' + y1 + ' ' + x1 + ',' + y1 + '" fill="none" stroke="' + (hot ? 'var(--signal)' : 'currentColor') + '" stroke-opacity="' + (hot ? 0.55 : 0.18) + '" stroke-width="' + w + '"><title>' + esc(l.from + ' → ' + l.to + ': ' + l.bytes + ' bytes, ' + l.calls + ' calls' + (hot ? ' · ' + l.labels.join(', ') : '')) + '</title></path>';
+  }
+  for (const x of Object.values(nodes)) {
+    svg += '<rect x="' + x.x + '" y="' + x.y + '" width="' + NW + '" height="' + x.h + '" fill="currentColor"/>';
+    svg += '<text x="' + (x.x + NW + 6) + '" y="' + (x.y + x.h / 2 + 4) + '" font-size="11" font-family="ui-monospace,monospace" fill="currentColor" stroke="var(--paper)" stroke-width="3" paint-order="stroke">' + esc(x.n.length > 40 ? x.n.slice(0, 39) + '…' : x.n) + '</text>';
+  }
+  return svg + '</svg>';
 }
 async function mem(id, action) { await fetch("/api/memory/" + id + "/" + action, { method: "POST", headers: { "X-Taktfab": "1" } }); load(); }
 async function act(id, action) { await fetch("/api/gates/" + id + "/" + action, { method: "POST", headers: { "X-Taktfab": "1" } }); setTimeout(load, 300); }
