@@ -123,6 +123,7 @@ bun /path/to/taktfab/src/cli.ts up
 | `andon [run]` / `resume [run]` | Stop or resume one run, or the whole line |
 | `ledger [--run r] [--verify] [--jsonl]` | Read the event log, verify its hash chain, or export it as JSONL |
 | `flow [--days 30] [--json]` | Where your data went: sources → agents → destinations, with data labels |
+| `mcp scan` | Admission scan of `mcp.servers`: tool poisoning, and the pin for each |
 | `quota [--json]` | Each pool's window: runs and tokens used, the learned limit, when it resets |
 | `fitness [--observe] [--json]` | Which agent wins which kind of task: runs, reward, $/task. `--observe` first checks git for reverts and human edits |
 | `memory [list \| search <q> \| add <text> \| pending \| accept <id> \| reject <id> \| forget <id>]` | What the factory remembers, and memory PRs |
@@ -244,6 +245,16 @@ tfab memory search rounding --repo .
 
 The Commentator runs on a local model only: the first model in the `providers.local` entry that `roles.commentator.models.prefer` names and the server has, or `commentator.model`. It reads the ledger, never the code. It writes the status line for each active run in the cockpit and `tfab status`, and the lessons above. It never makes the line wait: until its line is ready, and whenever no local model answers, a plain template stands in. `tfab doctor` shows which model it found.
 
+### MCP gateway
+
+Agents in a bay never see your own MCP servers. Each gets exactly one, `taktfab`: the gateway (`src/mcp-gateway.ts`), started for the length of the run. It serves `request_context`, and the servers in `mcp.servers` that list the agent's role, after an admission scan:
+
+- Every tool's name, description and schema is checked for poisoning: hidden Unicode, "ignore previous instructions", hidden directives, exfiltration wording, paths to secrets. A server with any such tool is left out (PY007).
+- The tool list is hashed. A server with a `pin` that no longer matches is left out (PY009), so a server cannot change its tools quietly. An unpinned server is admitted with a warning that gives the pin to set.
+- `tools:` limits a server to the tools you name.
+
+Upstream tools appear as `<server>__<tool>`. Each call is recorded as `mcp.call` with a lineage record, so it shows in `tfab flow`. `tfab mcp scan` runs the admission scan without a run and prints each pin. Lint flags unpinned servers (PY009), servers no role gets (PY001), and a web-like server for a role that writes code (PY006).
+
 ### Runtime guards
 
 - **Tool policy.** `guards.tools` rules are checked on every permission request an ACP agent makes, before the built-in default (reads and edits inside the bay; nothing else). A rule matches on `role`, `kind` (read, edit, execute, …), `path` (a glob over the files) and `command` (a glob over the request's title). The first match decides `allow` or `deny`. A rule can allow a command, such as `bun test*` for the builder, but nothing outside the bay. Five or more refusals in one attempt raise PY025.
@@ -267,6 +278,8 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 | PY020 | Security scanning switched off, or a scanner that failed or is missing |
 | PY021 | Model-written memories allowed in without review, or a Commentator that failed |
 | PY022 | Router candidates left out because their subscription is out of quota |
+| PY007 | An MCP server whose tool descriptions look poisoned (left out) |
+| PY009 | An MCP server without a pin, or whose tools changed since it was pinned (left out) |
 | PY024 | Files changed outside the task's `--scope` |
 | PY025 | An agent refused five or more permission requests in one attempt |
 | PY023 | An agent a residency rule or data label forbids for this repository (run fails before it starts) |
@@ -291,8 +304,9 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 - The cascade: a failed attempt goes to the next routed candidate.
 - The data-flow view: `tfab flow` and a Sankey in the cockpit, plus JSONL export of the ledger.
 - Runtime guards: a tool policy, secret redaction in the ledger, and scope checks.
+- The MCP gateway: admission scan, pins, per-role servers, and every call in the ledger.
 
-Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 138 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
+Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 144 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 

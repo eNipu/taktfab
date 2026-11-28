@@ -13,6 +13,7 @@ import { sh } from "./proc";
 import { Commentator, findLocalModel, statusLine } from "./commentator";
 import { type Memory, projectKey, type Scope } from "./memory";
 import { dataFlow } from "./flow";
+import { admit } from "./mcp-gateway";
 import { quotaStatus } from "./quota";
 import { makeScanner, SCANNERS } from "./security";
 import { serve } from "./server";
@@ -34,6 +35,7 @@ Usage:
                                     --observe first checks git for reverts and human edits
   tfab quota                        subscription windows: used, learned limit, resets
   tfab flow [--days 30] [--json]    where your data went: sources → agents → destinations
+  tfab mcp scan                     admission scan of mcp.servers: tool poisoning, pins
   tfab memory [list|search <q>]     what the factory remembers
   tfab memory add "<text>" [--scope project|agent|org] [--role builder] [--repo .]
   tfab memory pending | accept <id> | reject <id>     memory PRs
@@ -294,6 +296,22 @@ async function main() {
     if (flags.jsonl) { for (const e of evs) console.log(JSON.stringify(e)); return; }
     for (const e of evs) {
       console.log(`${C.dim(String(e.seq).padStart(4))} ${C.dim(e.ts.slice(11, 19))} ${e.run.padEnd(14)} ${e.type.padEnd(16)} ${C.dim(JSON.stringify(e.data).slice(0, 110))}`);
+    }
+    return;
+  }
+
+  if (cmd === "mcp") {
+    if (pos[1] !== "scan") { console.error("usage: tfab mcp scan"); process.exit(2); }
+    if (!cfg.mcpServers.length) return console.log("No MCP servers configured (mcp.servers).");
+    for (const u of cfg.mcpServers) {
+      const r = await admit([u], cfg.baseDir);
+      const a = r.admitted[0];
+      if (a) {
+        const pin = r.unpinned[0]?.pin ?? u.pin;
+        console.log(`${C.bold(u.name)} ✓ ${a.tools.length} tool${a.tools.length === 1 ? "" : "s"} (${a.tools.map((t) => t.name).join(", ")}) · roles ${u.roles.join(", ") || C.sig("none")}`);
+        console.log(r.unpinned.length ? C.sig(`  not pinned: set mcp.servers.${u.name}.pin: "${pin}"`) : C.dim(`  pin matches (${pin})`));
+        a.client.close();
+      } else console.log(`${C.bold(u.name)} ${C.sig(`✗ ${r.refused[0]?.why}`)}`);
     }
     return;
   }

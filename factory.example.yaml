@@ -140,6 +140,16 @@ memory:
   provenance: required
   untrusted_writes: review                  # model-written memories become memory PRs (tfab memory pending)
 
+# ---------- MCP gateway ----------
+mcp:
+  servers: {}                               # agents in a bay see only these, through Taktfab's gateway. For example:
+  # postgres:
+  #   command: npx
+  #   args: ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/dev"]
+  #   roles: [builder]
+  #   tools: [query]                        # expose only these tools
+  #   pin: "sha256:…"                       # from `tfab mcp scan`; a changed tool list is refused
+
 # ---------- Runtime guards ----------
 guards:
   tools:                                    # checked on every permission request an agent makes; first match wins

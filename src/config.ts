@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { MemoryConfig } from "./memory";
+import type { Upstream } from "./mcp-gateway";
 import type { PoolConfig } from "./quota";
 import type { Objective, Strategy } from "./router";
 import { SCANNERS, type Severity, SEVERITIES } from "./security";
@@ -54,6 +55,8 @@ export interface Config {
   memory: MemoryConfig;
   /** The repo map in each prompt: tokens for ranked files, and for the index of the rest. 0 switches it off. */
   kitting: { mapTokens: number; indexTokens: number; requestContext: boolean };
+  /** MCP servers the gateway may offer, with the roles allowed to use them. */
+  mcpServers: Array<Upstream & { roles: string[] }>;
   /** Per-pool quota windows and limits: claude, chatgpt, gemini. */
   quotas: Record<string, Partial<PoolConfig>>;
   g1: "human" | "auto";
@@ -118,6 +121,10 @@ export function normalize(raw: any, baseDir: string): Config {
     },
     security: securityConfig(raw),
     memory: memoryConfig(raw, baseDir, dirname(ledgerPath)),
+    mcpServers: Object.entries<any>(raw.mcp?.servers ?? {}).filter(([, v]) => v?.command).map(([name, v]) => ({
+      name, command: String(v.command), args: Array.isArray(v.args) ? v.args.map(String) : [], env: v.env, pin: v.pin,
+      tools: Array.isArray(v.tools) ? v.tools.map(String) : undefined, roles: Array.isArray(v.roles) ? v.roles.map(String) : [],
+    })),
     kitting: { mapTokens: Number(raw.kitting?.map_tokens ?? 1500), indexTokens: Number(raw.kitting?.index_tokens ?? 400), requestContext: raw.kitting?.request_context !== false },
     quotas: Object.fromEntries(Object.entries<any>(raw.quotas ?? {}).map(([k, v]) => [k, {
       ...(v?.window ? { windowMs: parseDuration(v.window) * 1000 } : {}),

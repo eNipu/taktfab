@@ -50,6 +50,14 @@ export function lintConfig(cfg: Config): Finding[] {
       out.push({ id: "PY012", level: "error", message: `reaction "when ${r.when} → ${r.do}" sends outbound without G4.` });
     }
   }
+  for (const u of cfg.mcpServers) {
+    if (!u.pin) out.push({ id: "PY009", level: "warn", message: `MCP server "${u.name}" has no pin: its tools could change without anyone noticing. Run \`tfab mcp scan\` and set mcp.servers.${u.name}.pin.` });
+    if (!u.roles.length) out.push({ id: "PY001", level: "warn", message: `MCP server "${u.name}" lists no roles, so no agent gets it. Add mcp.servers.${u.name}.roles.` });
+    const writer = u.roles.some((r) => r === "builder" || r === "tester");
+    if (writer && /fetch|browser|web|http|search/i.test(`${u.name} ${u.command} ${(u.args ?? []).join(" ")}`)) {
+      out.push({ id: "PY006", level: "error", message: `MCP server "${u.name}" looks like web access for a role that writes code: lethal trifecta. Give it to another role, or gate it.` });
+    }
+  }
   if (cfg.memory.enabled && cfg.memory.untrustedWrites === "allow") {
     out.push({ id: "PY021", level: "warn", message: "memory.untrusted_writes is allow: memories written by a model reach agents' prompts without review." });
   }

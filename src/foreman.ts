@@ -22,7 +22,7 @@ import { route, type RouteChoice } from "./router";
 import { changedFiles, countBySeverity, describe, makeScanner, rank, type Scanner, type SecFinding } from "./security";
 import { sanitizeUntrusted } from "./sanitize";
 import { checkSeal, listFiles, sealFiles, sealHash, type SealManifest } from "./seal";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export interface TaskSpec {
@@ -491,13 +491,24 @@ export class Foreman {
   /** Append the agents' request_context calls that are not in the ledger yet. */
   private ingestRequests(run: string, role: string, log: string) {
     if (!existsSync(log)) return;
-    const seen = this.ledger.events(run).filter((e) => e.type === "kit.requested").length;
+    const evs = this.ledger.events(run);
+    const seen = evs.filter((e) => ["kit.requested", "mcp.call", "mcp.admission"].includes(e.type)).length;
+    const warned = new Set(evs.filter((e) => e.type === "poka.warning").map((e) => e.data.message));
+    const warn = (id: string, message: string) => { if (!warned.has(message)) { warned.add(message); this.ledger.append(run, "poka.warning", { id, message }); } };
     const lines = readFileSync(log, "utf8").split("\n").filter(Boolean).slice(seen);
     for (const l of lines) {
-      try {
-        const r = JSON.parse(l);
+      let r: any;
+      try { r = JSON.parse(l); } catch { continue; } // a torn line
+      if (r.kind === "call") {
+        this.ledger.append(run, "mcp.call", { role, server: r.server, tool: r.tool, ok: r.ok, ms: r.ms, error: r.error ? redact(String(r.error)) : undefined });
+        this.ledger.append(run, "lineage", { role, harness: `mcp:${r.server}`, destination: `MCP server ${r.server}`, bytesOut: Number(r.bytesOut ?? 0), labels: ["tool-call"], policy: "allowed" });
+      } else if (r.kind === "refused" || r.kind === "unpinned") {
+        this.ledger.append(run, "mcp.admission", { role, server: r.server, ...(r.kind === "refused" ? { refused: r.why } : { unpinned: r.pin }) });
+        if (r.kind === "refused") warn(/^PY\d{3}/.exec(String(r.why))?.[0] ?? "PY009", `MCP server ${r.server} was left out: ${r.why}`);
+        else warn("PY009", `MCP server ${r.server} is not pinned; to pin its current tools, set mcp.servers.${r.server}.pin: "${r.pin}"`);
+      } else {
         this.ledger.append(run, "kit.requested", { role, what: redact(sanitizeUntrusted(String(r.what)).text), why: redact(sanitizeUntrusted(String(r.why ?? "")).text), files: r.files ?? [] });
-      } catch { /* a torn line */ }
+      }
     }
   }
 
@@ -723,7 +734,11 @@ export class Foreman {
     let context: { command: string; args: string[] } | undefined;
     if (this.cfg.kitting.requestContext) {
       mkdirSync(dirname(log), { recursive: true });
-      context = { command: process.execPath, args: [join(import.meta.dir, "mcp-context.ts"), workdir, log] };
+      // The gateway: request_context, plus the MCP servers this role may use, after an admission scan.
+      const ups = this.cfg.mcpServers.filter((u) => u.roles.includes(role)).map(({ roles, ...u }) => u);
+      const upPath = join(dirname(log), `${s.id}-${role}-mcp.json`);
+      writeFileSync(upPath, JSON.stringify(ups));
+      context = { command: process.execPath, args: [join(import.meta.dir, "mcp-gateway.ts"), workdir, log, upPath] };
     }
     const rules = toolRules(this.cfg.raw);
     const policy = rules.length ? (q: { kind?: string; title?: string; paths: string[] }) => decide(rules, { role, ...q })?.decision : undefined;
