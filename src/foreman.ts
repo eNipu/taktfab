@@ -13,6 +13,7 @@ import type { Ledger, LedgerEvent } from "./ledger";
 import { git, gitOk, shortId, tail } from "./proc";
 import { riskScore } from "./risk";
 import { isLimited, parseReset, poolOf, quotaStatus } from "./quota";
+import { allows, type Residency, residencyFor } from "./residency";
 import { route, type RouteChoice } from "./router";
 import { changedFiles, countBySeverity, describe, makeScanner, rank, type Scanner, type SecFinding } from "./security";
 import { sanitizeUntrusted } from "./sanitize";
@@ -248,9 +249,18 @@ export class Foreman {
     const scoped = scope.some((p) => p !== ".");
     const sparse = scoped ? [...new Set([...kit.sparse, s.spec.testDir])] : [];
     const context = await classify(s.spec.goal, s.spec.repo, scope);
-    const routes = await this.routeRoles(s, context.bucket);
+    const residency = await residencyFor(this.cfg, s.spec.repo, scope);
+    if (residency.labels.length || residency.only) this.ledger.append(s.id, "run.tainted", residency);
+    const routes = await this.routeRoles(s, context.bucket, residency);
+    for (const role of ["tester", "builder"] as const) {
+      if (routes[role]) continue;
+      const h = this.harnessFor(role, s.spec);
+      if (!allows(residency, h.id, h.model)) {
+        throw new Error(`PY023: the ${role} ${h.id} may not see this repository (${residency.rules.join("; ")})`);
+      }
+    }
     const memory = await this.recall(s, context.bucket);
-    return { spine: kit.spine, compiled: kit.compiled, tokens: kit.tokens, sparse, context, routes, ...(memory ? { memory } : {}) };
+    return { spine: kit.spine, compiled: kit.compiled, tokens: kit.tokens, sparse, context, routes, residency, ...(memory ? { memory } : {}) };
   }
 
   /** What the factory remembers, for each role, under the memory budget. */
@@ -297,7 +307,10 @@ export class Foreman {
     }
     if (this.deps.commentator) {
       try {
-        for (const l of await this.deps.commentator.lessons(s, evs)) {
+        // A lesson from a run that saw labelled data stays with that project: agent memories reach every repository.
+        const tainted = (s.done.kit?.residency?.labels ?? []).length > 0;
+        for (const l0 of await this.deps.commentator.lessons(s, evs)) {
+          const l = tainted ? { ...l0, scope: "project" as const, role: undefined } : l0;
           todo.push({ scope: l.scope, role: l.role, project: l.scope === "project" ? project : undefined, trust: "model", tags,
             provenance: { run: s.id, by: `commentator:${this.deps.commentator.model?.id ?? "?"}`, evidence: [`ledger:${s.id}`] }, text: l.text });
         }
@@ -319,7 +332,7 @@ export class Foreman {
   }
 
   /** Pick a harness for each routed role, tester first, then a builder from another family. */
-  private async routeRoles(s: RunState, bucket: string): Promise<Routes> {
+  private async routeRoles(s: RunState, bucket: string, residency: Residency): Promise<Routes> {
     const routes: Routes = {};
     const rows = fitnessRows(this.ledger).filter((r) => r.run !== s.id);
     for (const role of ["tester", "builder"] as const) {
@@ -327,14 +340,19 @@ export class Foreman {
       const other = role === "builder" ? (routes.tester?.family ?? this.pinnedFamily("tester", s.spec)) : this.pinnedFamily("builder", s.spec);
       const installed: Array<{ arm: string; family: string; source: string; remaining?: number }> = [];
       const out: string[] = [];
+      const kept: string[] = [];
       const pools = new Map(quotaStatus(this.ledger, this.cfg.quotas, this.now()).map((p) => [p.pool, p]));
       for (const arm of this.cfg.roles[role]!.candidates) {
         const h = makeHarness(arm);
+        if (!allows(residency, h.id, h.model)) { kept.push(arm); continue; } // hard constraint, before anything else
         if (!(await h.available())) continue;
         const { pool, source } = poolOf(h.id, h.model);
         const q = pools.get(pool);
         if (q?.limitedUntil) { out.push(`${arm} (${pool} until ${hhmm(q.limitedUntil)})`); continue; } // hard constraint
         installed.push({ arm, family: h.family, source, remaining: q?.remaining });
+      }
+      if (!installed.length && kept.length && !out.length) {
+        throw new Error(`PY023: no ${role} candidate may see this repository (${residency.rules.join("; ")}); left out: ${kept.join(", ")}`);
       }
       if (!installed.length && out.length) throw new QuotaError(`every installed ${role} candidate is out of quota: ${out.join(", ")}`, out[0]!.split(" (")[0]!);
       if (!installed.length) throw new Error(`no ${role} candidate is installed (tried ${this.cfg.roles[role]!.candidates.join(", ") || "none"}). Run \`tfab doctor\`.`);
@@ -611,7 +629,7 @@ export class Foreman {
     if (q?.limitedUntil) throw new QuotaError(`the ${pool} subscription is out of quota until ${hhmm(q.limitedUntil)}; ${role} ${h.id} was not started`, pool, q.limitedUntil);
     const before = new Set(await statusLines(s.spec.repo));
     const r = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000 });
-    this.record(s.id, role, h, r, prompt.length, attempt);
+    this.record(s.id, role, h, r, prompt.length, attempt, s.done.kit?.residency?.labels ?? []);
     if (!r.ok && isLimited(r.summary)) {
       const resetsAt = parseReset(r.summary, this.now())?.toISOString();
       this.ledger.append(s.id, "quota.limited", { pool, harness: h.id, role, resetsAt, message: r.summary.slice(0, 300) });
@@ -625,7 +643,7 @@ export class Foreman {
     return r;
   }
 
-  private record(run: string, role: string, h: Harness, r: HarnessResult, promptChars: number, attempt: number) {
+  private record(run: string, role: string, h: Harness, r: HarnessResult, promptChars: number, attempt: number, labels: string[] = []) {
     this.ledger.append(run, "harness.result", {
       role, harness: h.id, model: h.model ?? r.model, arm: armKey(h.id, h.model), family: !h.model && r.model ? familyOf(h.id, r.model) : h.family,
       attempt, ok: r.ok, summary: r.summary,
@@ -633,7 +651,7 @@ export class Foreman {
     });
     this.ledger.append(run, "lineage", {
       role, harness: h.id, destination: r.destination, bytesOut: promptChars,
-      tokensIn: r.tokensIn, tokensOut: r.tokensOut, labels: ["code"], policy: "allowed",
+      tokensIn: r.tokensIn, tokensOut: r.tokensOut, labels: ["code", ...labels], policy: "allowed",
     });
   }
 }

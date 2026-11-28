@@ -64,7 +64,14 @@ routing:
   order_of_spend: [subscription, local, api]  # quota arbitrage
   rules:
     - diversity: { roles: [builder, tester], require: different_model_family }
-    - residency: { repos: ["internal/*"], only: [local] }
+    - residency: { repos: ["internal/*"], only: [local] }   # matched against the folder, its path, or origin's owner/name
+
+data:
+  labels:                                   # files a run can see taint it; the policy limits who may run
+    "customers/**": pii
+    "**/.env*": secret
+  policy:
+    secret: { only: [local] }               # pii is local-only through the run.read reaction below
   shadow:
     enabled: true                           # champion/challenger on Replay Bench
     replay_last_n: 30

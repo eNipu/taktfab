@@ -165,6 +165,15 @@ Each task is classified into a bucket (task type / language / size, such as `bug
 
 The record is the **Fitness Ledger**, one row per run and role, built from the event ledger. Runs from before routing count too. The reward is `accepted × (1 − human_edit_ratio) × (1 − reverted_7d)`. `tfab fitness --observe` fills in the last two from git: lines that people changed in the merged files within 7 days, and any `git revert` of the merge.
 
+### Residency: where your code may go
+
+Two kinds of rule decide which agents may see a repository, and the Foreman applies them before anything starts:
+
+- `routing.rules: [{ residency: { repos: ["internal/*"], only: [local] } }]` matches the repository's folder name, its path, or `owner/name` from its `origin`.
+- `data.labels` marks paths (`"customers/**": pii`). A run whose scope can see a labelled file is tainted with that label, and `data.policy.<label>.only` (or a `run.read` reaction with `route::local_only`) limits it.
+
+`only` lists what may run: a kind of cost (`local`, `subscription`, `api`), a quota pool (`claude`, `chatgpt`, `gemini`), a model family (`anthropic`, `qwen`, ...) or a harness. Several rules intersect. The router leaves out every candidate a rule forbids. A pinned agent that a rule forbids fails the run at the kit step with PY023, without being started. The ledger records the labels on the run and on every lineage record. Lessons from a tainted run stay in that project's memory.
+
 ### Quota: subscription windows
 
 Subscriptions are flat-rate with rolling windows, and the vendors don't say how much is left, so Taktfab estimates it. Every agent run counts towards its pool: `claude` (Claude Code), `chatgpt` (Codex, either harness), `gemini`, `local` and `api`. A window opens at the first run after the last one closed (5 hours for Claude and ChatGPT, 24 for Gemini; set `quotas.<pool>.window`).
@@ -237,6 +246,7 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 | PY020 | Security scanning switched off, or a scanner that failed or is missing |
 | PY021 | Model-written memories allowed in without review, or a Commentator that failed |
 | PY022 | Router candidates left out because their subscription is out of quota |
+| PY023 | An agent a residency rule or data label forbids for this repository (run fails before it starts) |
 | PY003 | A memory that looks like it contains a secret (not saved) |
 
 ## Status and roadmap
@@ -252,8 +262,9 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 - Codex and Gemini CLI over ACP.
 - Cortex memory in a git repo, with memory PRs, and the Commentator on a local model.
 - The quota tracker: subscription windows, learned limits and the spend order.
+- Residency rules and data labels as hard routing constraints.
 
-Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 104 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The one that uses a real local model runs only with `TF_LOCAL_MODEL=<model>`.
+Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 110 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The one that uses a real local model runs only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 
