@@ -289,7 +289,7 @@ Upstream tools appear as `<server>__<tool>`. Each call is recorded as `mcp.call`
 
 **M0** runs one task end to end: kit, bay, seal, build, gate and merge, with the ledger, Andon, the CLI and a local cockpit, and has run with real agents.
 
-**M1 (in progress)** adds learning. Done so far:
+**M1** adds learning. Done:
 
 - The Fitness Ledger, the task classifier and late-outcome observation.
 - The Thompson-sampling router, with the diversity rule.
@@ -306,7 +306,13 @@ Upstream tools appear as `<server>__<tool>`. Each call is recorded as `mcp.call`
 - Runtime guards: a tool policy, secret redaction in the ledger, and scope checks.
 - The MCP gateway: admission scan, pins, per-role servers, and every call in the ledger.
 
-Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 144 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
+Left in M1, each waiting on something only a person can do:
+
+- **Mem0 as a memory index.** It needs a Python install. Cortex already rebuilds its index from the git repo, so Mem0 can be added behind it.
+- **Claude Code over ACP.** It needs `@agentclientprotocol/claude-agent-acp` installed. The headless `claude-code` harness works meanwhile.
+- **Agents inside the bay image.** Each agent CLI would need signing in inside the container.
+
+Cognee and the Kaizen night shift are M2. There are 144 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 
@@ -315,7 +321,7 @@ Known limits:
 - "Merge" is a local `git merge`; there are no hosted pull requests yet.
 - Failed runs keep their bay in `.taktfab/bays/` for inspection; there is no cleanup command yet.
 
-**Next:** agents inside sandboxes, a native harness, a token router across vendors, an MCP gateway, a fitness ledger that learns which agent wins which kind of task, per-agent memory, an emergency lane for critical CVEs, and the full Gemba floor view. See [BLUEPRINT.md](BLUEPRINT.md) and [docs/workstreams.md](docs/workstreams.md).
+**Next (M2):** agents inside sandboxes, a native harness, a token router across vendors, Replay Bench and champion/challenger routing, the Cognee project graph and the Kaizen night shift, Patch Pilot for critical CVEs, and the full Gemba floor view. See [BLUEPRINT.md](BLUEPRINT.md) and [docs/workstreams.md](docs/workstreams.md).
 
 ## The vocabulary
 
