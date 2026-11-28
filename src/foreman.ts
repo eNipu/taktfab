@@ -521,7 +521,8 @@ export class Foreman {
 
   private record(run: string, role: string, h: Harness, r: HarnessResult, promptChars: number, attempt: number) {
     this.ledger.append(run, "harness.result", {
-      role, harness: h.id, model: h.model, arm: armKey(h.id, h.model), family: h.family, attempt, ok: r.ok, summary: r.summary,
+      role, harness: h.id, model: h.model ?? r.model, arm: armKey(h.id, h.model), family: !h.model && r.model ? familyOf(h.id, r.model) : h.family,
+      attempt, ok: r.ok, summary: r.summary,
       costUsd: r.costUsd, tokensIn: r.tokensIn, tokensOut: r.tokensOut, ms: r.ms,
     });
     this.ledger.append(run, "lineage", {

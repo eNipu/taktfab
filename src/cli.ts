@@ -123,7 +123,7 @@ async function main() {
       console.log(`  ${a.ok ? "✓" : "○"} ${d.padEnd(16)} ${C.dim(a.detail)}${d === cfg.driver ? C.bold("  ← configured") : ""}`);
     }
     console.log(C.bold("Harnesses"));
-    for (const h of ["claude-code", "codex", "opencode"]) {
+    for (const h of ["claude-code", "codex", "codex-acp", "gemini-cli", "opencode"]) {
       const ok = await makeHarness(h).available();
       console.log(`  ${ok ? "✓" : "○"} ${h}`);
     }

@@ -1,13 +1,17 @@
 // Harnesses: the agents that do the work. Every harness implements one small
 // contract; the router (src/router.ts) learns which one wins each kind of task.
 //
-// M0 adapters:
+// Adapters:
 //   claude-code       `claude -p` headless, file-edit tools only, own subscription login
 //   codex             `codex exec --sandbox workspace-write`, own subscription login
+//   codex-acp         Codex over ACP (src/acp.ts), own subscription login
+//   gemini-cli        `gemini --acp` (src/acp.ts), own Google login
 //   opencode[:model]  `opencode run -m <model>` (e.g. opencode:ollama/qwen3-coder)
 //   scripted:<name>   deterministic functions, for tests and demos
+// Any harness takes a model as `harness@model`.
 import { existsSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { ACP_AGENTS, AcpHarness } from "./acp";
 import { sh, sha256, tail } from "./proc";
 
 export interface HarnessTask {
@@ -25,6 +29,8 @@ export interface HarnessResult {
   tokensOut?: number;
   destination: string;
   ms: number;
+  /** The model the agent says it used, when it was not pinned. */
+  model?: string;
 }
 
 export interface Harness {
@@ -35,12 +41,22 @@ export interface Harness {
   run(task: HarnessTask): Promise<HarnessResult>;
 }
 
+const VENDOR: Record<string, string> = { "claude-code": "anthropic", codex: "openai", "codex-acp": "openai", "gemini-cli": "google" };
+
 export function familyOf(harness: string, model?: string): string {
   if (harness.startsWith("scripted:")) return harness.split(":")[2] ?? "scripted";
-  if (harness === "claude-code") return "anthropic";
-  if (harness === "codex") return "openai";
-  if (harness === "gemini-cli") return "google";
+  const vendor = VENDOR[harness];
+  if (vendor) {
+    // A vendor CLI can be pointed at another family's model (Codex at a local
+    // Qwen, say); trust the model name when it names a family.
+    const f = model ? modelFamily(model.toLowerCase()) : undefined;
+    return f ?? vendor;
+  }
   const m = (model ?? harness.split(":").slice(1).join(":")).toLowerCase();
+  return modelFamily(m) ?? (m || "unknown");
+}
+
+function modelFamily(m: string): string | undefined {
   if (/claude|anthropic/.test(m)) return "anthropic";
   if (/gpt|openai|codex/.test(m)) return "openai";
   if (/gemini|google/.test(m)) return "google";
@@ -51,7 +67,8 @@ export function familyOf(harness: string, model?: string): string {
   if (/glm|zhipu/.test(m)) return "zhipu";
   if (/kimi|moonshot/.test(m)) return "moonshot";
   if (/grok|xai/.test(m)) return "xai";
-  return m || "unknown";
+  if (/gemma/.test(m)) return "google";
+  return undefined;
 }
 
 const AUTH = /\b401\b|unauthori[sz]ed|expired_secret_key|api key (has )?expired|not logged in|please (log|sign) ?in|invalid api key|authentication/i;
@@ -70,6 +87,18 @@ export function failureSummary(bin: string, loginCmd: string, out: string, code:
 }
 
 const has = async (bin: string) => (await sh(["sh", "-c", `command -v ${bin}`])).code === 0;
+
+/** Codex arguments that keep your own MCP servers and plugins (browser, computer use) out of the bay.
+ *  `-c mcp_servers={}` is merged into the table, not a replacement, so each server is switched off by name. */
+export async function codexIsolation(): Promise<string[]> {
+  const r = await sh(["codex", "-c", "features.plugins=false", "mcp", "list", "--json"]);
+  let servers: Array<{ name: string; enabled?: boolean }> = [];
+  try { servers = JSON.parse(r.stdout); } catch { throw new Error(`could not list codex's MCP servers, so they cannot be kept out of the bay: ${tail(r.stderr || r.stdout, 200)}`); }
+  const on = servers.filter((s) => s.enabled !== false).map((s) => s.name);
+  const odd = on.filter((n) => !/^[A-Za-z0-9_-]+$/.test(n));
+  if (odd.length) throw new Error(`codex has MCP servers whose names cannot be switched off from the command line (${odd.join(", ")}); rename them in ~/.codex/config.toml`);
+  return ["-c", "features.plugins=false", ...on.flatMap((n) => ["-c", `mcp_servers.${n}.enabled=false`])];
+}
 
 class ClaudeCode implements Harness {
   id = "claude-code";
@@ -100,7 +129,9 @@ class Codex implements Harness {
   constructor(public model?: string) {}
   available() { return has("codex"); }
   async run(t: HarnessTask): Promise<HarnessResult> {
-    const args = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check"];
+    let iso: string[];
+    try { iso = await codexIsolation(); } catch (e: any) { return { ok: false, summary: String(e.message), costUsd: 0, destination: "nowhere (not started)", ms: 0 }; }
+    const args = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", ...iso];
     if (this.model) args.push("--model", this.model);
     args.push(t.prompt);
     const r = await sh(args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
@@ -172,6 +203,7 @@ export function makeHarness(spec: string, model?: string): Harness {
   }
   if (spec === "claude-code") return new ClaudeCode(model);
   if (spec === "codex") return new Codex(model);
+  if (ACP_AGENTS[spec]) return new AcpHarness(ACP_AGENTS[spec], model);
   if (spec === "opencode" || spec.startsWith("opencode:")) return new OpenCode(model ?? (spec.split(":").slice(1).join(":") || undefined));
-  throw new Error(`unknown harness "${spec}" (supported: claude-code, codex, opencode[:model], scripted:<name>)`);
+  throw new Error(`unknown harness "${spec}" (supported: claude-code, codex, codex-acp, gemini-cli, opencode[:model], scripted:<name>)`);
 }

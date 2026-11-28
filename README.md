@@ -83,7 +83,7 @@ Every arrow is an event in the ledger. A run can stop anywhere (Andon, a crash, 
 
 ## Quickstart
 
-Requires [Bun](https://bun.sh) 1.2.21 or later and git. To run real agents you also need at least one of [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex) or [OpenCode](https://opencode.ai), signed in.
+Requires [Bun](https://bun.sh) 1.2.21 or later and git. To run real agents you also need at least one of [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli) or [OpenCode](https://opencode.ai), signed in. Codex over ACP also needs Zed's bridge: `npm install -g @zed-industries/codex-acp`.
 
 ```bash
 git clone https://github.com/eNipu/taktfab.git
@@ -132,9 +132,18 @@ bun /path/to/taktfab/src/cli.ts up
 |---|---|---|
 | `claude-code` | `claude -p … --permission-mode acceptEdits --allowedTools Read,Edit,Write,Glob,Grep` | Your Claude Code login; file edits only |
 | `codex` | `codex exec --sandbox workspace-write` | Your Codex login; Codex's own sandbox |
+| `codex-acp` | `codex-acp` over ACP, in its `auto` preset | Your Codex login; Taktfab answers its permission requests |
+| `gemini-cli` | `gemini --acp` | Your Google login; Taktfab serves its file reads and writes |
 | `opencode[:model]` | `opencode run --standalone -m <model>` | Any OpenCode model, e.g. `opencode:ollama/qwen3-coder:30b` for fully local |
 
-Override per task with `--tester` and `--builder`. If both come from the same model family, lint warns (PY010).
+Any spec takes a model as `spec@model`, for example `codex-acp@gpt-5.5`. Override per task with `--tester` and `--builder`. If both come from the same model family, lint warns (PY010). A vendor CLI pointed at another family's model (Codex at a local Qwen, say) counts as that model's family.
+
+Over [ACP](https://agentclientprotocol.com), Taktfab is the client, so the bay's walls are enforced on Taktfab's side as well as by the agent:
+
+- File reads and writes are served only inside the bay, never in `.git`, and symlinks out are followed and refused.
+- Permission requests are granted only for reading and editing inside the bay. Shell commands, network access and anything outside the bay are refused, and each refusal is listed in the run's summary.
+- No full-access mode, and none of the MCP servers or plugins from your own `~/.codex` or `~/.gemini` config: a bay agent cannot reach your browser, your DNS or your cloud account through them.
+- When an agent reports which model it used, that model and its family go into the ledger.
 
 ### Routing: let the ledger choose
 
@@ -193,8 +202,9 @@ A finding at or above `security.block_at` (default `high`, or the threshold in `
 - The Thompson-sampling router, with the diversity rule.
 - The daily budget: a G-day gate, or `budgets.on_exceed: stop`.
 - The security reviewer, with the G-sec gate.
+- Codex and Gemini CLI over ACP.
 
-Still to come in M1: Codex and Gemini CLI over ACP, subscription quota tracking, and Cortex memory with a local Commentator. There are 60 tests; the ones that use real gitleaks and osv-scanner run only where those are installed.
+Still to come in M1: subscription quota tracking, and Cortex memory with a local Commentator. There are 72 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription.
 
 Known limits:
 

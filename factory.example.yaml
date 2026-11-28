@@ -82,12 +82,12 @@ roles:
     autonomy: L0
   builder:
     harness: ledger                         # the Fitness Ledger router picks one of the candidates per task
-    candidates: [claude-code, "opencode:ollama/qwen3-coder"]   # "harness@model" pins a model, e.g. claude-code@sonnet
+    candidates: [claude-code, gemini-cli, "opencode:ollama/qwen3-coder"]   # "harness@model" pins a model, e.g. claude-code@sonnet
     replicas: 2
     tools: [bay.full, mirror, router]
     autonomy: L2
   tester:
-    harness: codex                          # different model family from the builder (PY010)
+    harness: codex-acp                      # different model family from the builder (PY010)
     models: { prefer: [ledger] }
     tools: [bay.full, playwright, coverage, mutation]
     seals_acceptance_tests: true
