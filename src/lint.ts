@@ -50,6 +50,9 @@ export function lintConfig(cfg: Config): Finding[] {
       out.push({ id: "PY012", level: "error", message: `reaction "when ${r.when} → ${r.do}" sends outbound without G4.` });
     }
   }
+  if (cfg.memory.enabled && cfg.memory.untrustedWrites === "allow") {
+    out.push({ id: "PY021", level: "warn", message: "memory.untrusted_writes is allow: memories written by a model reach agents' prompts without review." });
+  }
   if (!cfg.security.scanners.length) {
     out.push({ id: "PY020", level: "warn", message: "security.scanners is empty: changes merge without a security scan." });
   }

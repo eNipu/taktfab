@@ -40,7 +40,7 @@ providers:
   local:
     - name: local-coder
       endpoint: http://localhost:11434/v1   # Ollama / LM Studio / MLX / vLLM
-      models: [qwen3-coder, gpt-oss-20b]
+      models: [qwen3-coder, gpt-oss-20b, gemma4:26b]   # the Commentator uses the first one the server has
   harnesses:
     - id: claude-code
       transport: acp
@@ -120,12 +120,13 @@ roles:
 
 # ---------- Memory ----------
 memory:
-  source_of_truth: git://./memory           # markdown + index, reviewable
-  indexes:
+  source_of_truth: git://./memory           # its own git repo: one Markdown file per memory
+  budget_tokens: 1200                       # memories per agent prompt, by relevance × recency × trust
+  indexes:                                  # M1 indexes the files itself; these backends come later
     project: cognee
     agent: mem0
   provenance: required
-  untrusted_writes: review
+  untrusted_writes: review                  # model-written memories become memory PRs (tfab memory pending)
 
 # ---------- Gates ----------
 gates:                                      # Jidoka: stop the line, call a human

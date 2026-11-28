@@ -2,6 +2,7 @@
 // so later milestones can read them without breaking M0.
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import type { MemoryConfig } from "./memory";
 import type { Objective, Strategy } from "./router";
 import { SCANNERS, type Severity, SEVERITIES } from "./security";
 
@@ -45,6 +46,7 @@ export interface Config {
   timezone: string;
   routing: Routing;
   security: SecurityConfig;
+  memory: MemoryConfig;
   g1: "human" | "auto";
   /** Merge without asking when the risk score is below this. 0 = always ask. */
   g2AutoBelow: number;
@@ -105,6 +107,7 @@ export function normalize(raw: any, baseDir: string): Config {
       objective: { quality: 1, cost: 0.3, latency: 0.1, ...(raw.routing?.objective ?? {}) },
     },
     security: securityConfig(raw),
+    memory: memoryConfig(raw, baseDir, dirname(ledgerPath)),
     g1: raw.gates?.G1_design?.approve === "auto" ? "auto" : "human",
     g2AutoBelow,
     retries: Number(raw.verify?.retries ?? 2),
@@ -130,6 +133,18 @@ function securityConfig(raw: any): SecurityConfig {
   const fromGate = /severity\s*>=\s*(\w+)/.exec(String(raw.gates?.G_sec?.when ?? ""))?.[1];
   const b = String(raw.security?.block_at ?? fromGate ?? "high").toLowerCase() as Severity;
   return { scanners, blockAt: SEVERITIES.includes(b) ? b : "high", semgrepConfig: raw.security?.semgrep_config ?? "p/default" };
+}
+
+function memoryConfig(raw: any, baseDir: string, stateDir: string): MemoryConfig {
+  const m = raw.memory ?? {};
+  // git://./memory → <factory dir>/memory. Without a memory section it stays in the state directory.
+  const src = typeof m.source_of_truth === "string" ? m.source_of_truth.replace(/^git:\/\//, "") : undefined;
+  return {
+    enabled: m.enabled !== false,
+    dir: src ? resolve(baseDir, src) : resolve(stateDir, "memory"),
+    budgetTokens: Number(m.budget_tokens ?? 1200),
+    untrustedWrites: m.untrusted_writes === "allow" ? "allow" : "review",
+  };
 }
 
 function parseDuration(s: string | number): number {

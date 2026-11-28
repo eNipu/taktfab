@@ -6,7 +6,9 @@ import { createBay, removeBay, type Bay } from "./bay";
 import type { Config } from "./config";
 import { armKey, classify, fitnessRows } from "./fitness";
 import { familyOf, type Harness, type HarnessResult, makeHarness } from "./harness";
+import { type Commentator } from "./commentator";
 import { compileSpine } from "./kitting";
+import { Cortex, projectKey } from "./memory";
 import type { Ledger, LedgerEvent } from "./ledger";
 import { git, gitOk, shortId, tail } from "./proc";
 import { riskScore } from "./risk";
@@ -72,13 +74,26 @@ export interface ForemanDeps {
   now?: () => Date;
   /** Security scanners; defaults to the ones in `security.scanners`. */
   scanners?: Scanner[];
+  /** Memory; defaults to the repo in `memory.dir` when memory is enabled. null switches it off. */
+  cortex?: Cortex | null;
+  /** Writes lessons after a run. Without one, only evidence and people write memories. */
+  commentator?: Commentator;
 }
 
 export class Foreman {
   private bays = new Map<string, Bay>();
   private active = new Set<string>();
+  private capturing = new Set<Promise<unknown>>();
+  readonly cortex: Cortex | null;
 
-  constructor(public ledger: Ledger, public cfg: Config, private deps: ForemanDeps = {}) {}
+  constructor(public ledger: Ledger, public cfg: Config, private deps: ForemanDeps = {}) {
+    this.cortex = deps.cortex !== undefined ? deps.cortex : cfg.memory.enabled ? new Cortex(cfg.memory) : null;
+  }
+
+  /** Resolves when every memory capture started so far has finished. */
+  async settled(): Promise<void> {
+    while (this.capturing.size) await Promise.allSettled([...this.capturing]);
+  }
 
   // ---------- commands ----------
 
@@ -108,7 +123,11 @@ export class Foreman {
     try {
       for (;;) {
         const s = this.state(id);
-        if (s.status !== "running") return s;
+        if (s.status !== "running") {
+          if (s.status !== "done" && s.status !== "failed") return s;
+          await this.capture(s);
+          return this.state(id);
+        }
         const next = STEPS.find((st) => !(st in s.done));
         if (!next) {
           this.ledger.append(id, "run.done", { costUsd: s.costUsd });
@@ -149,7 +168,9 @@ export class Foreman {
     this.ledger.append(g.run, "gate.rejected", { gate: gateId, by, reason });
     const step = g.kind === "G2" ? "gate" : g.kind === "G-sec" ? "scan" : "build";
     this.ledger.append(g.run, "run.failed", { step, error: `rejected at ${g.kind}${reason ? `: ${reason}` : ""}` });
-    return this.state(g.run);
+    const s = this.state(g.run);
+    void this.capture(s); // await foreman.settled() to wait for it
+    return s;
   }
 
   /** Andon: stop one run, or the whole line when run is omitted. */
@@ -227,7 +248,73 @@ export class Foreman {
     const sparse = scoped ? [...new Set([...kit.sparse, s.spec.testDir])] : [];
     const context = await classify(s.spec.goal, s.spec.repo, scope);
     const routes = await this.routeRoles(s, context.bucket);
-    return { spine: kit.spine, compiled: kit.compiled, tokens: kit.tokens, sparse, context, routes };
+    const memory = await this.recall(s, context.bucket);
+    return { spine: kit.spine, compiled: kit.compiled, tokens: kit.tokens, sparse, context, routes, ...(memory ? { memory } : {}) };
+  }
+
+  /** What the factory remembers, for each role, under the memory budget. */
+  private async recall(s: RunState, bucket: string) {
+    if (!this.cortex) return undefined;
+    const project = await projectKey(s.spec.repo);
+    const query = `${s.spec.goal} ${bucket.replace(/\//g, " ")} ${(s.spec.scope ?? []).join(" ")}`;
+    const out: Record<string, { ids: string[]; text: string; tokens: number }> = {};
+    for (const role of ["tester", "builder"] as const) {
+      const r = this.cortex.recall({ query, role, project });
+      out[role] = { ids: r.memories.map((m) => m.id), text: r.text, tokens: r.tokens };
+      if (r.memories.length) this.ledger.append(s.id, "memory.recalled", { role, ids: out[role]!.ids, tokens: r.tokens });
+    }
+    return { project, ...out };
+  }
+
+  /** After a run: remember what people and evidence said, and the Commentator's lessons. Once per run. */
+  capture(s: RunState): Promise<unknown> {
+    if (!this.cortex || this.ledger.events(s.id).some((e) => e.type === "memory.capturing")) return Promise.resolve();
+    const job = this.doCapture(s).finally(() => this.capturing.delete(job));
+    this.capturing.add(job);
+    return job;
+  }
+
+  private async doCapture(s: RunState) {
+    const cortex = this.cortex!;
+    const evs = this.ledger.events(s.id);
+    this.ledger.append(s.id, "memory.capturing", {});
+    const project = s.done.kit?.memory?.project ?? await projectKey(s.spec.repo);
+    const tags = (s.done.kit?.context?.bucket ?? "").split("/").filter(Boolean);
+    const at = (e: LedgerEvent) => `ledger:${s.id}#${e.seq}`;
+    const todo: Array<Parameters<Cortex["remember"]>[0]> = [];
+
+    for (const e of evs.filter((x) => x.type === "gate.rejected" && x.data.reason)) {
+      // A person's reason for saying no is the most valuable thing a run produces.
+      todo.push({ scope: "project", project, trust: "human", tags,
+        provenance: { run: s.id, by: String(e.data.by ?? "human"), evidence: [at(e)] },
+        text: `A change for "${s.spec.goal.slice(0, 80)}" was rejected: ${e.data.reason}` });
+    }
+    for (const e of evs.filter((x) => x.type === "poka.warning" && x.data.id === "PY017")) {
+      todo.push({ scope: "agent", role: "tester", trust: "evidence", tags,
+        provenance: { run: s.id, by: "taktfab", evidence: [at(e)] },
+        text: `Write tests only inside ${s.spec.testDir}/. In ${project}, a tester also changed other files and they were reverted: ${String(e.data.message).split(": ").slice(1).join(": ").slice(0, 160)}` });
+    }
+    if (this.deps.commentator) {
+      try {
+        for (const l of await this.deps.commentator.lessons(s, evs)) {
+          todo.push({ scope: l.scope, role: l.role, project: l.scope === "project" ? project : undefined, trust: "model", tags,
+            provenance: { run: s.id, by: `commentator:${this.deps.commentator.model?.id ?? "?"}`, evidence: [`ledger:${s.id}`] }, text: l.text });
+        }
+      } catch (e: any) {
+        this.ledger.append(s.id, "poka.warning", { id: "PY021", message: `the Commentator could not write lessons: ${String(e?.message ?? e).slice(0, 200)}` });
+      }
+    }
+    const written = [];
+    for (const m of todo) {
+      try {
+        const w = await cortex.remember(m);
+        written.push(w);
+        this.ledger.append(s.id, "memory.written", { id: w.id, scope: m.scope, trust: m.trust, pending: w.pending, why: w.why, duplicateOf: w.duplicateOf });
+      } catch (e: any) {
+        this.ledger.append(s.id, "poka.warning", { id: "PY003", message: String(e?.message ?? e).slice(0, 200) });
+      }
+    }
+    this.ledger.append(s.id, "memory.captured", { written: written.filter((w) => !w.duplicateOf).length, pending: written.filter((w) => w.pending).length });
   }
 
   /** Pick a harness for each routed role, tester first, then a builder from another family. */
@@ -534,9 +621,11 @@ export class Foreman {
 
 // ---------- prompts ----------
 
-function context(s: RunState): string {
+function context(s: RunState, role: Role): string {
   const c = s.done.kit?.compiled;
-  return c ? `\n\nProject instructions (compiled from the AGENTS.md files on this path):\n${c}` : "";
+  const m: string | undefined = s.done.kit?.memory?.[role]?.text;
+  return (c ? `\n\nProject instructions (compiled from the AGENTS.md files on this path):\n${c}` : "")
+    + (m ? `\n\nWhat the factory remembers from earlier runs (id · scope · trust; "model" memories may be wrong, so check them against the code):\n${m}` : "");
 }
 
 export function testerPrompt(s: RunState): string {
@@ -548,7 +637,7 @@ Rules:
 - Write test files ONLY inside \`${s.spec.testDir}/\`. Do not create or change any file outside it. Do not implement the feature.
 - The tests run with \`${s.spec.testCmd}\` and must fail until the feature exists.
 - Keep them small, deterministic and fast. Cover the main behaviour and one or two edge cases.
-- After the build starts, these files are sealed: nobody can change them.${context(s)}`;
+- After the build starts, these files are sealed: nobody can change them.${context(s, "tester")}`;
 }
 
 export function builderPrompt(s: RunState, notes: string): string {
@@ -559,7 +648,7 @@ Goal: ${s.spec.goal}
 Make the sealed acceptance tests in \`${s.spec.testDir}/\` pass.
 - The files in \`${s.spec.testDir}/\` are SEALED. Changing, deleting or renaming any of them fails the run immediately.
 - Change only what the goal needs. Do not add dependencies unless the goal requires it.
-- Verification runs \`${s.spec.testCmd}\` in a sandbox after you finish.${notes ? `\n\nThe previous attempt failed verification. Output:\n\`\`\`\n${notes}\n\`\`\`` : ""}${context(s)}`;
+- Verification runs \`${s.spec.testCmd}\` in a sandbox after you finish.${notes ? `\n\nThe previous attempt failed verification. Output:\n\`\`\`\n${notes}\n\`\`\`` : ""}${context(s, "builder")}`;
 }
 
 // ---------- git helpers ----------

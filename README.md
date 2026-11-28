@@ -118,11 +118,12 @@ bun /path/to/taktfab/src/cli.ts up
 | Command | What it does |
 |---|---|
 | `task "<goal>" --test <cmd> --tests <dir>` | Run one task through the line. Options: `--scope`, `--tester`, `--builder`, `--env`, `--repo` |
-| `status` | Runs, their step, cost and open gates |
-| `approve <gate>` / `reject <gate> [reason]` | Decide a gate |
+| `status` | Runs, their step, cost, open gates and the Commentator's status line |
+| `approve <gate>` / `reject <gate> [reason]` | Decide a gate. A rejection's reason becomes a project memory |
 | `andon [run]` / `resume [run]` | Stop or resume one run, or the whole line |
 | `ledger [--run r] [--verify]` | Read the event log, or verify its hash chain |
 | `fitness [--observe] [--json]` | Which agent wins which kind of task: runs, reward, $/task. `--observe` first checks git for reverts and human edits |
+| `memory [list \| search <q> \| add <text> \| pending \| accept <id> \| reject <id> \| forget <id>]` | What the factory remembers, and memory PRs |
 | `lint` | Check `factory.yaml` against the Poka-yoke rules |
 | `up [--port]` | Start the local cockpit |
 
@@ -176,6 +177,35 @@ After the build passes, the `scan` step looks only at what the change adds:
 
 A finding at or above `security.block_at` (default `high`, or the threshold in `gates.G_sec.when`) stops the line at the **G-sec** gate. Rejecting it fails the run and counts against the builder in the Fitness Ledger. Smaller findings raise the merge risk score. A scanner that isn't installed is skipped; `tfab doctor` lists them. A scanner that crashes raises PY020 rather than passing silently. By default, the scanners are the ones listed in `roles.security.tools`.
 
+### Memory (Cortex)
+
+The factory remembers in its own git repo (`memory.source_of_truth`, default `.taktfab/memory`). Each memory is one Markdown file with YAML front matter: scope, trust and provenance (the run, who wrote it, the ledger events behind it). You can read, edit, delete or revert memories like any other file. Taktfab rebuilds its index from the files every time, so a hand edit counts at once.
+
+| Scope | File | Reaches |
+|---|---|---|
+| `agent` | `agent/<role>/<id>.md` | That role, in every project |
+| `project` | `project/<name>-<first commit>/<id>.md` | Every role, in that repository and its clones |
+| `org` | `org/<id>.md` | Every role, everywhere |
+
+At the kit step, each role gets the memories that fit its budget (`memory.budget_tokens`, default 1200), ranked by relevance (BM25 on the goal), recency and trust. The prompt marks each memory's id, scope and trust. After a run, Taktfab writes:
+
+- A person's reason for rejecting a gate, as a project memory with trust `human`. The next run on that repository sees it.
+- Evidence it collected itself, such as a tester that wrote outside the test folder, with trust `evidence`.
+- The Commentator's lessons, after a run with friction (a retry, a failure, a rejection), with trust `model`.
+
+Memories that could poison later prompts become **memory PRs**: a `review/<id>` branch in the memory repo, not part of anything an agent sees. That covers anything written by a model (unless `memory.untrusted_writes: allow`), anything that looks like a prompt injection, and anything bound for org scope that a person did not write. Accept one with `tfab memory accept <id>` (its trust becomes `human`), or **Keep** and **Discard** in the cockpit. A memory that looks like it contains a secret is refused, and a near-duplicate is not written twice.
+
+```bash
+tfab memory add "Money is stored in integer cents." --repo .
+tfab memory add "Run bun test before you finish." --scope agent --role builder
+tfab memory pending
+tfab memory search rounding --repo .
+```
+
+### Commentator
+
+The Commentator runs on a local model only: the first model in the `providers.local` entry that `roles.commentator.models.prefer` names and the server has, or `commentator.model`. It reads the ledger, never the code. It writes the status line for each active run in the cockpit and `tfab status`, and the lessons above. It never makes the line wait: until its line is ready, and whenever no local model answers, a plain template stands in. `tfab doctor` shows which model it found.
+
 ### Safety rules (Poka-yoke)
 
 | Rule | Catches |
@@ -191,6 +221,8 @@ A finding at or above `security.block_at` (default `high`, or the threshold in `
 | PY018 | Any agent that writes outside its bay (run fails) |
 | PY019 | A role routed by the ledger with no candidates |
 | PY020 | Security scanning switched off, or a scanner that failed or is missing |
+| PY021 | Model-written memories allowed in without review, or a Commentator that failed |
+| PY003 | A memory that looks like it contains a secret (not saved) |
 
 ## Status and roadmap
 
@@ -203,8 +235,9 @@ A finding at or above `security.block_at` (default `high`, or the threshold in `
 - The daily budget: a G-day gate, or `budgets.on_exceed: stop`.
 - The security reviewer, with the G-sec gate.
 - Codex and Gemini CLI over ACP.
+- Cortex memory in a git repo, with memory PRs, and the Commentator on a local model.
 
-Still to come in M1: subscription quota tracking, and Cortex memory with a local Commentator. There are 72 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription.
+Still to come in M1: subscription quota tracking. Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 94 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The one that uses a real local model runs only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 

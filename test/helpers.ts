@@ -42,6 +42,7 @@ export function testConfig(overrides: any = {}) {
     gates: { G2_merge: { when: "risk < 30" } },
     verify: { retries: 2 },
     security: { scanners: [] },
+    memory: { enabled: false },
     ...overrides,
   }, state);
 }

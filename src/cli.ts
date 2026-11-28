@@ -10,6 +10,8 @@ import { makeHarness } from "./harness";
 import { Ledger } from "./ledger";
 import { lintConfig } from "./lint";
 import { sh } from "./proc";
+import { Commentator, findLocalModel, statusLine } from "./commentator";
+import { type Memory, projectKey, type Scope } from "./memory";
 import { makeScanner, SCANNERS } from "./security";
 import { serve } from "./server";
 
@@ -28,6 +30,10 @@ Usage:
   tfab ledger [--run r] [--verify]  the hash-chained event ledger
   tfab fitness [--observe] [--json] which agent wins which kind of task;
                                     --observe first checks git for reverts and human edits
+  tfab memory [list|search <q>]     what the factory remembers
+  tfab memory add "<text>" [--scope project|agent|org] [--role builder] [--repo .]
+  tfab memory pending | accept <id> | reject <id>     memory PRs
+  tfab memory forget <id> [reason]
   tfab up [--port 7070]             live cockpit on http://127.0.0.1:7070
 
 Global flags: --config <factory.yaml> --driver local|docker|apple-container`;
@@ -52,12 +58,15 @@ const C = {
   sig: (s: string) => `\x1b[38;5;166m${s}\x1b[0m`,
 };
 
-function open(flags: Record<string, string | true>): { cfg: Config; ledger: Ledger; foreman: Foreman } {
+async function open(flags: Record<string, string | true>, withCommentator = false) {
   const cfg = loadConfig(typeof flags.config === "string" ? flags.config : "factory.yaml");
   if (typeof flags.driver === "string") cfg.driver = flags.driver as Driver;
   const ledger = new Ledger(cfg.ledgerPath);
-  return { cfg, ledger, foreman: new Foreman(ledger, cfg) };
+  const commentator = new Commentator(withCommentator ? (await findLocalModel(cfg)).model : undefined);
+  return { cfg, ledger, commentator, foreman: new Foreman(ledger, cfg, { commentator }) };
 }
+
+const memLine = (m: Memory) => `${C.bold(m.id)} ${C.dim(`${m.scope}${m.role ? `:${m.role}` : ""}${m.project ? `:${m.project}` : ""} · ${m.trust} · ${m.provenance.by}${m.provenance.run ? ` · ${m.provenance.run}` : ""}`)}\n  ${m.text.replace(/\s+/g, " ")}`;
 
 function printRun(r: RunState) {
   const color = r.status === "done" ? C.bold : r.status === "running" ? (s: string) => s : C.sig;
@@ -90,6 +99,8 @@ function narrate(ledger: Ledger, run: () => string | undefined) {
       "poka.violation": C.sig(`  ✗ ${d.id}: ${d.harness} wrote outside its bay: ${(d.files ?? []).join(", ")}`),
       "run.failed": C.sig(`✗ failed at ${d.step}: ${d.error}`),
       "run.done": C.bold(`✓ done`),
+      "memory.recalled": C.dim(`  memory: ${d.ids?.length} for the ${d.role} (${d.tokens} tokens)`),
+      "memory.written": d.duplicateOf ? C.dim(`  memory: already known (${d.duplicateOf})`) : `  memory: ${d.pending ? `memory PR ${d.id} (${d.why}) · tfab memory accept ${d.id}` : `remembered ${d.id}`} ${C.dim(`(${d.scope}, ${d.trust})`)}`,
     };
     if (line[e.type]) console.log(line[e.type]);
   });
@@ -116,7 +127,7 @@ async function main() {
   }
 
   if (cmd === "doctor") {
-    const { cfg } = open(flags);
+    const { cfg } = await open(flags);
     console.log(C.bold("Sandboxes"));
     for (const d of ["local", "docker", "apple-container"] as Driver[]) {
       const a = await driverAvailable(d);
@@ -133,6 +144,9 @@ async function main() {
       const j: any = await r.json();
       console.log(`  ✓ ollama · ${(j.models ?? []).map((m: any) => m.name).join(", ") || "no models pulled"}`);
     } catch { console.log(`  ○ ollama ${C.dim("not running (ollama serve)")}`); }
+    const lm = await findLocalModel(cfg);
+    console.log(`${C.bold("Commentator")}\n  ${lm.model ? "✓" : "○"} ${lm.why}${lm.model ? "" : C.dim("  (status lines and lessons fall back to plain templates)")}`);
+    console.log(`${C.bold("Memory")}\n  ${cfg.memory.enabled ? "✓" : "○"} ${cfg.memory.enabled ? cfg.memory.dir : "off (memory.enabled: false)"}`);
     console.log(C.bold("Security scanners"));
     for (const id of SCANNERS) {
       const ok = await makeScanner(id).available();
@@ -146,7 +160,7 @@ async function main() {
   }
 
   if (cmd === "lint") {
-    const { cfg } = open(flags);
+    const { cfg } = await open(flags);
     const f = lintConfig(cfg);
     if (!f.length) return console.log("Poka-yoke: no findings.");
     for (const x of f) console.log(`${x.level === "error" ? C.sig("error") : "warn "} ${x.id}  ${x.message}`);
@@ -154,7 +168,49 @@ async function main() {
     return;
   }
 
-  const { cfg, ledger, foreman } = open(flags);
+  const { cfg, ledger, foreman, commentator } = await open(flags, ["task", "approve", "reject", "resume", "up", "status"].includes(cmd));
+
+  if (cmd === "memory") {
+    const cortex = foreman.cortex;
+    if (!cortex) { console.error("memory is off (memory.enabled: false)"); process.exit(1); }
+    const sub = pos[1] ?? "list";
+    if (sub === "list") {
+      const all = cortex.all().sort((a, b) => b.created.localeCompare(a.created));
+      if (!all.length) console.log(`No memories yet in ${cortex.cfg.dir}.`);
+      for (const m of all) console.log(memLine(m));
+      const p = await cortex.pending();
+      if (p.length) console.log(C.sig(`\n${p.length} memory PR${p.length === 1 ? "" : "s"} waiting: tfab memory pending`));
+      return;
+    }
+    if (sub === "search") {
+      const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+      const r = cortex.recall({ query: pos.slice(2).join(" "), project: await projectKey(repo), role: typeof flags.role === "string" ? flags.role : undefined, budgetTokens: 100_000 });
+      for (const m of r.memories) console.log(`${C.dim(m.score.toFixed(2))} ${memLine(m)}`);
+      return;
+    }
+    if (sub === "add") {
+      const text = pos.slice(2).join(" ");
+      const scope = (typeof flags.scope === "string" ? flags.scope : "project") as Scope;
+      if (!text || !["project", "agent", "org"].includes(scope)) { console.error('usage: tfab memory add "<text>" [--scope project|agent|org] [--role builder] [--repo .]'); process.exit(2); }
+      const role = typeof flags.role === "string" ? flags.role : undefined;
+      const project = scope === "project" ? await projectKey(resolve(typeof flags.repo === "string" ? flags.repo : ".")) : undefined;
+      const w = await cortex.remember({ scope, role, project, trust: "human", text, provenance: { by: "cli", evidence: [] } });
+      if (w.duplicateOf) return console.log(C.dim(`already known as ${w.duplicateOf}`));
+      if (w.pending) return console.log(C.sig(`memory PR ${w.id}: needs review (${w.why})`) + C.dim(` · tfab memory accept ${w.id}`));
+      return console.log(`remembered ${w.id} ${C.dim(`→ ${join(cortex.cfg.dir, w.path)}`)}`);
+    }
+    if (sub === "pending") {
+      const p = await cortex.pending();
+      if (!p.length) return console.log("No memory PRs waiting.");
+      for (const x of p) console.log(`${memLine(x.memory)}\n  ${C.sig(`needs review: ${x.why}`)} ${C.dim(`· tfab memory accept ${x.id} | reject ${x.id}`)}`);
+      return;
+    }
+    if (sub === "accept") return console.log(`accepted ${(await cortex.accept(pos[2] ?? "", "cli")).id}`);
+    if (sub === "reject") { await cortex.reject(pos[2] ?? ""); return console.log(`rejected ${pos[2]}`); }
+    if (sub === "forget") return console.log(`forgot ${(await cortex.forget(pos[2] ?? "", pos.slice(3).join(" "))).id} ${C.dim("(git history keeps it)")}`);
+    console.error(`unknown memory command "${sub}"`);
+    process.exit(2);
+  }
 
   if (cmd === "task") {
     const goal = pos.slice(1).join(" ");
@@ -186,14 +242,26 @@ async function main() {
   if (cmd === "status") {
     const runs = pos[1] ? [foreman.state(pos[1])] : foreman.runs();
     if (!runs.length) return console.log("No runs yet.");
-    for (const r of runs) printRun(r);
+    for (const r of runs) {
+      printRun(r);
+      const evs = ledger.events(r.id);
+      // The model only for a run you asked about or one still in progress; the template for the rest.
+      console.log(C.dim(`  ${pos[1] || r.status === "running" || r.status === "waiting" ? await commentator.narrate(r, evs) : statusLine(r, evs)}`));
+    }
     return;
   }
 
   if (cmd === "approve" || cmd === "reject") {
     const gate = pos[1];
     if (!gate) { console.error(`usage: tfab ${cmd} <gate>`); process.exit(2); }
-    if (cmd === "reject") return printRun(foreman.reject(gate, "cli", pos.slice(2).join(" ")));
+    if (cmd === "reject") {
+      const run = foreman.openGates().find((g) => g.id === gate)?.run;
+      const stop = narrate(ledger, () => run);
+      const s = foreman.reject(gate, "cli", pos.slice(2).join(" "));
+      await foreman.settled(); // the rejection reason becomes a memory
+      stop();
+      return printRun(s);
+    }
     let run: string | undefined;
     const stop = narrate(ledger, () => run);
     run = foreman.openGates().find((g) => g.id === gate)?.run;
@@ -245,7 +313,7 @@ async function main() {
   if (cmd === "up") {
     const port = Number(typeof flags.port === "string" ? flags.port : 7070);
     for (const f of lintConfig(cfg)) console.log(`${f.level === "error" ? C.sig("error") : C.dim("warn ")} ${f.id} ${C.dim(f.message)}`);
-    const srv = serve(foreman, cfg, port);
+    const srv = serve(foreman, cfg, port, commentator);
     console.log(`${C.bold("taktfab cockpit")} → http://${srv.hostname}:${srv.port}  ${C.dim(`(driver ${cfg.driver} · ledger ${cfg.ledgerPath})`)}`);
     return;
   }
