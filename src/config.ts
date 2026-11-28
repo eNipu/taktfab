@@ -53,6 +53,8 @@ export interface Config {
   routing: Routing;
   security: SecurityConfig;
   memory: MemoryConfig;
+  /** Agent CLIs in their own container (driver docker or apple-container), not on the host. */
+  agents: { inBay: boolean; image: string; network: string; mounts: string[]; env: string[] };
   /** The repo map in each prompt: tokens for ranked files, and for the index of the rest. 0 switches it off. */
   kitting: { mapTokens: number; indexTokens: number; requestContext: boolean };
   /** MCP servers the gateway may offer, with the roles allowed to use them. */
@@ -121,6 +123,13 @@ export function normalize(raw: any, baseDir: string): Config {
     },
     security: securityConfig(raw),
     memory: memoryConfig(raw, baseDir, dirname(ledgerPath)),
+    agents: {
+      inBay: !!raw.runtime?.agents?.in_bay,
+      image: String(raw.runtime?.agents?.image ?? "taktfab/agents:local"),
+      network: String(raw.runtime?.agents?.network ?? "bridge"),
+      mounts: Array.isArray(raw.runtime?.agents?.mounts) ? raw.runtime.agents.mounts.map(String) : [],
+      env: Array.isArray(raw.runtime?.agents?.env) ? raw.runtime.agents.env.map(String) : [],
+    },
     mcpServers: Object.entries<any>(raw.mcp?.servers ?? {}).filter(([, v]) => v?.command).map(([name, v]) => ({
       name, command: String(v.command), args: Array.isArray(v.args) ? v.args.map(String) : [], env: v.env, pin: v.pin,
       tools: Array.isArray(v.tools) ? v.tools.map(String) : undefined, roles: Array.isArray(v.roles) ? v.roles.map(String) : [],

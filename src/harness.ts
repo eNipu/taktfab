@@ -22,6 +22,8 @@ export interface HarnessTask {
   timeoutMs?: number;
   /** The request_context MCP server (stdio) to give the agent, if any. */
   context?: { command: string; args: string[] };
+  /** Runs the agent's command somewhere else, such as its own container (runtime.agents.in_bay). */
+  wrap?: (cmd: string[]) => string[];
   /** guards.tools: decide a permission request before the built-in default. */
   policy?: (q: { kind?: string; title?: string; paths: string[] }) => "allow" | "deny" | undefined;
 }
@@ -127,7 +129,7 @@ class ClaudeCode implements Harness {
       "--allowedTools", `Read,Edit,Write,Glob,Grep${t.context ? `,${CONTEXT_TOOL}` : ""}`];
     if (t.context) args.push("--mcp-config", JSON.stringify({ mcpServers: { taktfab: { type: "stdio", ...t.context } } }));
     if (this.model) args.push("--model", this.model);
-    const r = await sh(args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
+    const r = await sh(t.wrap ? t.wrap(args) : args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
     let j: any = {};
     try { j = JSON.parse(r.stdout); } catch { /* non-JSON output */ }
     const ok = r.code === 0 && !j.is_error;
@@ -152,7 +154,7 @@ class Codex implements Harness {
     const args = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", ...iso, ...codexContext(t.context)];
     if (this.model) args.push("--model", this.model);
     args.push(t.prompt);
-    const r = await sh(args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
+    const r = await sh(t.wrap ? t.wrap(args) : args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
     const ok = r.code === 0;
     return { ok, summary: ok ? tail(r.stdout || r.stderr, 1500) : failureSummary("codex", "codex login", `${r.stdout}\n${r.stderr}`, r.code), costUsd: 0, destination: "OpenAI (via Codex CLI, own login)", ms: r.ms };
   }
@@ -178,7 +180,7 @@ class OpenCode implements Harness {
     const args = ["opencode", "run", "--standalone", "--archived"];
     if (this.model) args.push("-m", this.model);
     args.push(t.prompt);
-    const r = await sh(args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
+    const r = await sh(t.wrap ? t.wrap(args) : args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
     const local = /^ollama\/|^lmstudio\//.test(this.model ?? "");
     const ok = r.code === 0;
     return { ok, summary: ok ? tail(r.stdout || r.stderr, 1500) : failureSummary("opencode", "opencode auth login", `${r.stdout}\n${r.stderr}`, r.code), costUsd: 0, destination: local ? "local model (this machine)" : "provider via OpenCode", ms: r.ms };

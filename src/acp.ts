@@ -147,7 +147,8 @@ export class AcpHarness implements Harness {
     if (this.agent.isolate && !this.cmdOverride) {
       try { iso = await this.agent.isolate(); } catch (e: any) { return { ...done(false, String(e.message)), destination: "nowhere (not started)" }; }
     }
-    const cmd = [...(this.cmdOverride ?? this.agent.cmd), ...iso, ...(this.model && this.agent.modelArgs ? this.agent.modelArgs(this.model) : [])];
+    const raw = [...(this.cmdOverride ?? this.agent.cmd), ...iso, ...(this.model && this.agent.modelArgs ? this.agent.modelArgs(this.model) : [])];
+    const cmd = t.wrap ? t.wrap(raw) : raw;
 
     let proc: ReturnType<typeof Bun.spawn>;
     try {

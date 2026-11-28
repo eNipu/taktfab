@@ -28,6 +28,12 @@ runtime:
     min_package_age_days: 7                 # anti-slopsquatting
   max_parallel_bays: 3
 
+  agents:
+    in_bay: false                           # true: each agent CLI runs in its own container, not on this machine
+    image: taktfab/agents:local             # docker build -f docker/agents.Dockerfile -t taktfab/agents:local .
+    network: bridge                         # agents must reach their vendor; the test container stays offline
+    mounts: []                              # credentials you signed in to, e.g. "~/.codex:/root/.codex"
+
 # ---------- Switchboard ----------
 providers:
   token_router:

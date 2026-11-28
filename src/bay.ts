@@ -61,6 +61,33 @@ async function prepareClone(o: BayOpts): Promise<{ path: string; branch: string 
   return { path, branch };
 }
 
+export interface AgentContainer {
+  cli: "docker" | "container";
+  image: string;
+  /** Agents must reach their vendor: "bridge" by default. The test container stays on --network none. */
+  network: string;
+  /** host:container[:ro] mounts, such as a credentials folder you signed in to. */
+  mounts: string[];
+  /** Environment variables passed through by name. */
+  env: string[];
+}
+
+/**
+ * Run an agent CLI in its own container: the bay mounted at the same path as on the
+ * host, so prompts, ACP file paths and the MCP gateway's arguments all stay valid.
+ */
+export function agentWrap(c: AgentContainer, workdir: string, extraMounts: string[] = []): (cmd: string[]) => string[] {
+  const home = process.env.HOME ?? "";
+  const expand = (m: string) => (m.startsWith("~/") ? home + m.slice(1) : m);
+  return (cmd) => [
+    c.cli, "run", "--rm", "-i", "--network", c.network,
+    "-v", `${workdir}:${workdir}`, "-w", workdir,
+    ...[...c.mounts, ...extraMounts].flatMap((m) => ["-v", expand(m)]),
+    ...c.env.flatMap((e) => ["-e", e]),
+    c.image, ...cmd,
+  ];
+}
+
 /** Remove a bay's files. The run's branch lives on in the main repo once fetched. */
 export function removeBay(path: string) {
   rmSync(path, { recursive: true, force: true });

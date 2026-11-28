@@ -2,7 +2,7 @@
 //   kit → bay → seal → build (+verify) → gate → merge
 // LLMs only do the work *inside* seal and build. Every transition is an
 // event in the ledger, so a run resumes exactly where it stopped.
-import { createBay, removeBay, type Bay } from "./bay";
+import { agentWrap, createBay, removeBay, type Bay } from "./bay";
 import type { Config } from "./config";
 import { armKey, classify, fitnessRows } from "./fitness";
 import { familyOf, type Harness, type HarnessResult, makeHarness } from "./harness";
@@ -737,6 +737,8 @@ export class Foreman {
     if (q?.limitedUntil) throw new QuotaError(`the ${pool} subscription is out of quota until ${hhmm(q.limitedUntil)}; ${role} ${h.id} was not started`, pool, q.limitedUntil);
     const before = new Set(await statusLines(s.spec.repo));
     const log = join(this.cfg.stateDir, "requests", `${s.id}.jsonl`);
+    const inBay = this.cfg.agents.inBay && this.cfg.driver !== "local" && !h.id.startsWith("scripted:");
+    const taktfab = join(import.meta.dir, "..");
     let context: { command: string; args: string[] } | undefined;
     if (this.cfg.kitting.requestContext) {
       mkdirSync(dirname(log), { recursive: true });
@@ -744,11 +746,16 @@ export class Foreman {
       const ups = this.cfg.mcpServers.filter((u) => u.roles.includes(role)).map(({ roles, ...u }) => u);
       const upPath = join(dirname(log), `${s.id}-${role}-mcp.json`);
       writeFileSync(upPath, JSON.stringify(ups));
-      context = { command: process.execPath, args: [join(import.meta.dir, "mcp-gateway.ts"), workdir, log, upPath] };
+      // In a container the gateway runs on the image's bun, from Taktfab's source mounted read-only.
+      context = { command: inBay ? "bun" : process.execPath, args: [join(import.meta.dir, "mcp-gateway.ts"), workdir, log, upPath] };
     }
     const rules = toolRules(this.cfg.raw);
     const policy = rules.length ? (q: { kind?: string; title?: string; paths: string[] }) => decide(rules, { role, ...q })?.decision : undefined;
-    const r0 = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000, context, policy });
+    const wrap = inBay
+      ? agentWrap({ cli: this.cfg.driver === "docker" ? "docker" : "container", ...this.cfg.agents }, workdir, [`${taktfab}:${taktfab}:ro`, `${dirname(log)}:${dirname(log)}`])
+      : undefined;
+    if (inBay && attempt === 1) this.ledger.append(s.id, "agent.container", { role, harness: h.id, image: this.cfg.agents.image, network: this.cfg.agents.network });
+    const r0 = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000, context, policy, wrap });
     // Output filter: nothing that looks like a secret reaches the ledger or the next prompt.
     const r = { ...r0, summary: redact(r0.summary) };
     if ((r.permissions?.denied ?? 0) >= 5) {

@@ -58,6 +58,9 @@ export function lintConfig(cfg: Config): Finding[] {
       out.push({ id: "PY006", level: "error", message: `MCP server "${u.name}" looks like web access for a role that writes code: lethal trifecta. Give it to another role, or gate it.` });
     }
   }
+  if (cfg.agents.inBay && cfg.driver === "local") {
+    out.push({ id: "PY016", level: "warn", message: "runtime.agents.in_bay needs the docker or apple-container driver; with the local driver, agents still run on this machine." });
+  }
   if (cfg.memory.enabled && cfg.memory.untrustedWrites === "allow") {
     out.push({ id: "PY021", level: "warn", message: "memory.untrusted_writes is allow: memories written by a model reach agents' prompts without review." });
   }

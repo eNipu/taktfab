@@ -113,6 +113,15 @@ bun /path/to/taktfab/src/cli.ts up
 
 `init` writes a `factory.yaml` and ignores `.taktfab/`. `doctor` shows which sandboxes, agents and local models are available. `up` opens a live cockpit at http://127.0.0.1:7070 with runs, open gates, an Andon button and the event feed.
 
+### Agents in containers
+
+With `runtime.agents.in_bay: true` and the docker or apple-container driver, every agent CLI runs in its own container (`docker run --rm -i`) from `runtime.agents.image`, instead of on your machine:
+
+- The bay is mounted at the same path as on the host, so prompts, ACP file paths and the MCP gateway's arguments stay valid. Taktfab's own source is mounted read-only, for the gateway.
+- Agents get `runtime.agents.network` (default `bridge`), since they must reach their vendor. The container the tests run in stays on `--network none`.
+- No credentials go in. Sign in to each CLI yourself and list its folder in `runtime.agents.mounts`, such as `"~/.codex:/root/.codex"`, and any API-key variables by name in `runtime.agents.env`.
+- `docker/agents.Dockerfile` builds an image with bun, git and the agent CLIs: `docker build -f docker/agents.Dockerfile -t taktfab/agents:local .`
+
 ### Commands
 
 | Command | What it does |
@@ -320,13 +329,13 @@ Left in M1, each waiting on something only a person can do:
 
 - **Mem0: trying it.** The adapter is built and tested against a fake Mem0 server. It needs a Mem0 server installed (Python) before it can run for real.
 - **Claude Code over ACP: trying it.** The `claude-acp` harness is built and tested against a fake ACP agent. It needs `@agentclientprotocol/claude-agent-acp` installed before it can run for real.
-- **Agents inside the bay image.** Each agent CLI would need signing in inside the container.
+- **Agents inside the bay image: trying it.** Built, and an ACP agent was run in a real container in the tests. To use it for real, someone has to build `taktfab/agents:local` (`docker/agents.Dockerfile`, which downloads the CLIs) and sign each CLI in through `runtime.agents.mounts`.
 
-Cognee and the Kaizen night shift are M2. There are 153 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
+Cognee and the Kaizen night shift are M2. There are 156 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 
-- Agent CLIs run on the host inside the bay clone and rely on their own sandbox modes. Only test runs happen inside the Docker or Apple `container` bay. M1 moves agents into the bay image.
+- By default, agent CLIs run on the host inside the bay clone and rely on their own sandbox modes. With `runtime.agents.in_bay: true` and the docker or apple-container driver, each agent runs in its own container instead (see below); that needs the agent image built and each CLI signed in.
 - The Docker and Apple `container` drivers are implemented but not yet tested.
 - "Merge" is a local `git merge`; there are no hosted pull requests yet.
 - Failed runs keep their bay in `.taktfab/bays/` for inspection; there is no cleanup command yet.
