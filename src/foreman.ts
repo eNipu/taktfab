@@ -14,6 +14,7 @@ import { git, gitOk, shortId, tail } from "./proc";
 import { riskScore } from "./risk";
 import { isLimited, parseReset, poolOf, quotaStatus } from "./quota";
 import { allows, type Residency, residencyFor } from "./residency";
+import { apply, dedupe, triage, triageNote, type Triaged } from "./triage";
 import { route, type RouteChoice } from "./router";
 import { changedFiles, countBySeverity, describe, makeScanner, rank, type Scanner, type SecFinding } from "./security";
 import { sanitizeUntrusted } from "./sanitize";
@@ -449,9 +450,11 @@ export class Foreman {
     const existing = s.gates.find((g) => g.kind === "G-sec");
     if (existing?.status === "open") return "wait";
     if (existing?.status === "rejected") throw new Error("rejected at G-sec");
-    const prior = this.ledger.events(s.id).filter((e) => e.type === "scan.result");
+    const evs = this.ledger.events(s.id);
+    const prior = evs.filter((e) => e.type === "scan.result");
     if (existing?.status === "approved") {
-      const findings = prior.flatMap((e) => e.data.findings ?? []) as SecFinding[];
+      const tri = evs.filter((e) => e.type === "scan.triaged").at(-1)?.data;
+      const findings = (tri ? tri.findings : prior.flatMap((e) => e.data.findings ?? [])) as SecFinding[];
       return { counts: countBySeverity(findings), blocking: findings.filter((f) => this.blocks(f)).length, approvedBy: existing.by };
     }
 
@@ -482,13 +485,32 @@ export class Foreman {
     if (scanners.length && Object.values(ran).every((v) => v === "not installed")) {
       this.ledger.append(s.id, "poka.warning", { id: "PY020", message: `no security scanner is installed (${scanners.map((x) => x.id).join(", ")}); this change was not scanned. Run \`tfab doctor\`.` });
     }
-    const blocking = findings.filter((f) => this.blocks(f)).sort((a, b) => rank(b.severity) - rank(a.severity));
+    const { findings: final, triaged } = await this.triageFindings(s, findings, bay.workdir);
+    const blocking = final.filter((f) => this.blocks(f)).sort((a, b) => rank(b.severity) - rank(a.severity));
     if (blocking.length) {
       const title = `${blocking.length} security finding${blocking.length === 1 ? "" : "s"} at or above ${this.cfg.security.blockAt} in "${s.spec.goal.slice(0, 50)}"`;
-      this.openGate(s.id, "G-sec", title, undefined, blocking.slice(0, 5).map(describe));
+      this.openGate(s.id, "G-sec", title, undefined, blocking.slice(0, 5).map((f) => describe(f) + triageNote(f)));
       return "wait";
     }
-    return { counts: countBySeverity(findings), blocking: 0, files: files.length, scanners: ran };
+    return { counts: countBySeverity(final), blocking: 0, files: files.length, scanners: ran, ...(triaged ? { triaged } : {}) };
+  }
+
+  /** Dedupe, then let the local model advise. Its failure is a warning; the raw findings still stand. */
+  private async triageFindings(s: RunState, raw: SecFinding[], dir: string): Promise<{ findings: Triaged[]; triaged?: number }> {
+    let fs = dedupe(raw);
+    const model = this.deps.commentator?.model;
+    let triaged: number | undefined;
+    if (fs.length && model && this.cfg.security.triage !== "off") {
+      try {
+        fs = await triage(model, fs, dir);
+        triaged = fs.filter((f) => f.triage).length;
+      } catch (e: any) {
+        this.ledger.append(s.id, "poka.warning", { id: "PY020", message: `triage by the local model failed, so the findings are untriaged: ${String(e?.message ?? e).slice(0, 200)}` });
+      }
+    }
+    const { kept, dropped } = apply(fs, this.cfg.security.triage === "filter" ? "filter" : "annotate");
+    if (raw.length) this.ledger.append(s.id, "scan.triaged", { findings: kept, dropped, merged: raw.length - fs.length, model: model?.id });
+    return { findings: kept, triaged };
   }
 
   private blocks(f: SecFinding): boolean {

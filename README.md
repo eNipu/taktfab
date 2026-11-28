@@ -200,6 +200,8 @@ After the build passes, the `scan` step looks only at what the change adds:
 
 A finding at or above `security.block_at` (default `high`, or the threshold in `gates.G_sec.when`) stops the line at the **G-sec** gate. Rejecting it fails the run and counts against the builder in the Fitness Ledger. Smaller findings raise the merge risk score. A scanner that isn't installed is skipped; `tfab doctor` lists them. A scanner that crashes raises PY020 rather than passing silently. By default, the scanners are the ones listed in `roles.security.tools`.
 
+Before the gate, findings are triaged. Reports of the same thing from several scanners (one CVE from both osv-scanner and trivy) merge into one. Then, if a local model answers (the Commentator's), it reads each finding with the code around it and says whether it is real, how exploitable it is, and why. That advice shows on the G-sec gate. A medium finding it rates real and highly exploitable is raised to high. Its advice never unblocks anything by default: code can carry text aimed at the model, so a "likely false positive" still waits for you. `security.triage: filter` lets it drop likely false positives, never a secret or a critical finding. `security.triage: off` skips the model.
+
 ### Memory (Cortex)
 
 The factory remembers in its own git repo (`memory.source_of_truth`, default `.taktfab/memory`). Each memory is one Markdown file with YAML front matter: scope, trust and provenance (the run, who wrote it, the ledger events behind it). You can read, edit, delete or revert memories like any other file. Taktfab rebuilds its index from the files every time, so a hand edit counts at once.
@@ -263,8 +265,9 @@ The Commentator runs on a local model only: the first model in the `providers.lo
 - Cortex memory in a git repo, with memory PRs, and the Commentator on a local model.
 - The quota tracker: subscription windows, learned limits and the spend order.
 - Residency rules and data labels as hard routing constraints.
+- Triage of security findings: dedupe, and a local model's advice on the gate.
 
-Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 110 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The one that uses a real local model runs only with `TF_LOCAL_MODEL=<model>`.
+Memory indexes beyond the built-in one (Mem0, Cognee) and the Kaizen night shift come later. There are 118 tests. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`.
 
 Known limits:
 

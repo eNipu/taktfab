@@ -28,6 +28,8 @@ export interface SecurityConfig {
   /** Findings at or above this severity open the G-sec gate. */
   blockAt: Severity;
   semgrepConfig: string;
+  /** What the local model's triage may do: annotate (default) or filter likely false positives. */
+  triage: "annotate" | "filter" | "off";
 }
 
 export interface Config {
@@ -140,7 +142,8 @@ function securityConfig(raw: any): SecurityConfig {
     : known(raw.roles?.security?.tools) ?? [...SCANNERS];
   const fromGate = /severity\s*>=\s*(\w+)/.exec(String(raw.gates?.G_sec?.when ?? ""))?.[1];
   const b = String(raw.security?.block_at ?? fromGate ?? "high").toLowerCase() as Severity;
-  return { scanners, blockAt: SEVERITIES.includes(b) ? b : "high", semgrepConfig: raw.security?.semgrep_config ?? "p/default" };
+  return { scanners, blockAt: SEVERITIES.includes(b) ? b : "high", semgrepConfig: raw.security?.semgrep_config ?? "p/default",
+    triage: raw.security?.triage === "filter" ? "filter" : raw.security?.triage === "off" ? "off" : "annotate" };
 }
 
 function memoryConfig(raw: any, baseDir: string, stateDir: string): MemoryConfig {
