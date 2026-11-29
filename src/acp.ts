@@ -10,13 +10,15 @@
 //     agent config.
 //
 //   gemini-cli    `gemini --acp`, own Google login
-//   codex-acp     `codex-acp` (Zed's ACP bridge to Codex), own ChatGPT login
+//   codex-acp     `codex-acp` (the ACP bridge to Codex), own ChatGPT login
 //   claude-acp    `claude-agent-acp` (the ACP bridge to Claude Code), own Claude login
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import type { Harness, HarnessResult, HarnessTask } from "./harness";
 import { codexIsolation, failureSummary } from "./harness";
 import { sh, tail } from "./proc";
+
+type Json = any;
 
 export interface AcpAgent {
   id: string;
@@ -27,6 +29,8 @@ export interface AcpAgent {
   modelArgs?: (model: string) => string[];
   /** Extra arguments worked out at start, to keep the agent's own tools out of the bay. Throws to refuse to start. */
   isolate?: () => Promise<string[]>;
+  /** `_meta` sent with session/new: agent-specific options, such as keeping your own settings out. */
+  sessionMeta?: Json;
   loginCmd: string;
   destination: string;
 }
@@ -39,7 +43,10 @@ export const ACP_AGENTS: Record<string, AcpAgent> = {
   },
   "claude-acp": {
     // No model flag: the model is chosen through the session's config option.
+    // No settings sources: your own ~/.claude settings, hooks, plugins, skills
+    // and MCP servers stay out of the bay, as do the bay repo's .claude files.
     id: "claude-acp", family: "anthropic", cmd: ["claude-agent-acp"],
+    sessionMeta: { claudeCode: { options: { settingSources: [], strictMcpConfig: true } } },
     loginCmd: "claude /login", destination: "Anthropic (via Claude Code over ACP, own login)",
   },
   "codex-acp": {
@@ -53,7 +60,6 @@ const EDIT_MODES = ["auto", "autoEdit", "auto_edit", "acceptEdits", "default"];
 /** Tool kinds a bay agent may be granted without a human. */
 const SAFE_KINDS = new Set(["read", "edit", "delete", "move", "search", "think"]);
 
-type Json = any;
 
 class RpcError extends Error {
   constructor(public code: number, message: string, public data?: Json) { super(message); }
@@ -161,6 +167,7 @@ export class AcpHarness implements Harness {
     const message: string[] = [];
     const denied: string[] = [];
     let toolCalls = 0, costUsd = 0;
+    let reportedModel: string | undefined; // the model that actually answered, when the agent says
     const permissions = { allowed: 0, denied: 0, byRule: 0 };
     const touched = new Set<string>();
     const touch = (p?: string) => { if (p && insideBay(t.workdir, p)) touched.add(relative(resolve(t.workdir), resolve(t.workdir, p))); };
@@ -213,7 +220,11 @@ export class AcpHarness implements Harness {
         if (u.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") message.push(u.content.text);
         else if (u.sessionUpdate === "tool_call") { toolCalls++; for (const l of u.locations ?? []) touch(l?.path); }
         else if (u.sessionUpdate === "tool_call_update") for (const l of u.locations ?? []) touch(l?.path);
-        else if (u.sessionUpdate === "usage_update" && u.cost?.currency === "USD") costUsd = Number(u.cost.amount) || costUsd;
+        else if (u.sessionUpdate === "usage_update") {
+          if (u.cost?.currency === "USD") costUsd = Number(u.cost.amount) || costUsd;
+          const m = u._meta?.["_claude/model"]; // claude-agent-acp names the concrete model; "default" or "sonnet" is only an alias
+          if (typeof m === "string" && m) reportedModel = m;
+        }
       },
     );
 
@@ -251,7 +262,7 @@ export class AcpHarness implements Harness {
       });
       if (init?.protocolVersion !== 1) throw new RpcError(-1, `${bin} speaks ACP version ${init?.protocolVersion}, Taktfab speaks 1`);
       const mcpServers = t.context ? [{ name: "taktfab", command: t.context.command, args: t.context.args, env: [] }] : [];
-      const s = await conn.request("session/new", { cwd: resolve(t.workdir), mcpServers });
+      const s = await conn.request("session/new", { cwd: resolve(t.workdir), mcpServers, ...(this.agent.sessionMeta ? { _meta: this.agent.sessionMeta } : {}) });
       sessionId = s.sessionId;
       const modes: string[] = (s.modes?.availableModes ?? []).map((m: any) => m.id);
       const mode = EDIT_MODES.find((m) => modes.includes(m));
@@ -265,9 +276,10 @@ export class AcpHarness implements Harness {
         else if (ids.includes(this.model)) await conn.request("session/set_model", { sessionId, modelId: this.model });
         else throw new RpcError(-1, `${bin} does not offer the model "${this.model}" (it offers: ${[...values, ...ids].join(", ") || "none listed"})`);
       }
-      const usedModel: string | undefined = this.model ?? modelOpt?.currentValue ?? s.models?.currentModelId;
+      const chosenModel: string | undefined = this.model ?? modelOpt?.currentValue ?? s.models?.currentModelId;
 
       const r = await conn.request("session/prompt", { sessionId, prompt: [{ type: "text", text: t.prompt }] });
+      const usedModel = reportedModel ?? chosenModel;
       const text = message.join("").trim();
       const notes = [`${toolCalls} tool call${toolCalls === 1 ? "" : "s"}`, ...(denied.length ? [`refused: ${denied.slice(0, 3).join("; ")}`] : [])].join(" · ");
       const extra = { costUsd, tokensIn: r?.usage?.inputTokens, tokensOut: r?.usage?.outputTokens, model: usedModel, touched: [...touched].sort(), permissions };

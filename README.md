@@ -83,7 +83,7 @@ Every arrow is an event in the ledger. A run can stop anywhere (Andon, a crash, 
 
 ## Quickstart
 
-Requires [Bun](https://bun.sh) 1.2.21 or later and git. To run real agents you also need at least one of [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli) or [OpenCode](https://opencode.ai), signed in. Codex over ACP also needs Zed's bridge: `npm install -g @zed-industries/codex-acp`.
+Requires [Bun](https://bun.sh) 1.2.21 or later and git. To run real agents you also need at least one of [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://github.com/openai/codex), [Gemini CLI](https://github.com/google-gemini/gemini-cli) or [OpenCode](https://opencode.ai), signed in. Codex over ACP also needs its bridge: `npm install -g @agentclientprotocol/codex-acp` (it replaces `@zed-industries/codex-acp`).
 
 ```bash
 git clone https://github.com/eNipu/taktfab.git
@@ -158,7 +158,7 @@ With `runtime.agents.in_bay: true` and the docker or apple-container driver, eve
 | `codex` | `codex exec --sandbox workspace-write` | Your Codex login; Codex's own sandbox |
 | `codex-acp` | `codex-acp` over ACP, in its `auto` preset | Your Codex login; Taktfab answers its permission requests |
 | `gemini-cli` | `gemini --acp` | Your Google login; Taktfab serves its file reads and writes |
-| `claude-acp` | `claude-agent-acp` over ACP | Your Claude login; needs `npm install -g @agentclientprotocol/claude-agent-acp`. Its model is chosen through the session (`claude-acp@<model>`) |
+| `claude-acp` | `claude-agent-acp` over ACP | Your Claude login; needs `npm install -g @agentclientprotocol/claude-agent-acp`. Its model is chosen through the session (`claude-acp@<model>`), and the ledger records the model that actually answered |
 | `opencode[:model]` | `opencode run --standalone -m <model>` | Any OpenCode model, e.g. `opencode:ollama/qwen3-coder:30b` for fully local |
 
 Any spec takes a model as `spec@model`, for example `codex-acp@gpt-5.5`. Override per task with `--tester` and `--builder`. If both come from the same model family, lint warns (PY010). A vendor CLI pointed at another family's model (Codex at a local Qwen, say) counts as that model's family.
@@ -344,19 +344,19 @@ Upstream tools appear as `<server>__<tool>`. Each call is recorded as `mcp.call`
 - Runtime guards: a tool policy, secret redaction in the ledger, and scope checks.
 - The MCP gateway: admission scan, pins, per-role servers, and every call in the ledger.
 
-All of M1 is built. **The memory index** ran against a real Cognee 1.6.11 server on Ollama (gemma4:26b, nomic-embed-text): write, recall by meaning, forget and reindex, with each role kept to its own datasets (`TF_COGNEE_URL=<url> bun test test/cognee.test.ts`). Mem0 is tested only against a fake server. Two pieces have only been tested against stand-ins, because using them for real needs a person to install or sign in:
+All of M1 is built. **The memory index** ran against a real Cognee 1.6.11 server on Ollama (gemma4:26b, nomic-embed-text): write, recall by meaning, forget and reindex, with each role kept to its own datasets (`TF_COGNEE_URL=<url> bun test test/cognee.test.ts`). Mem0 is tested only against a fake server. **Claude Code over ACP** (`claude-acp`, bridge 0.113) fixed `add()` in a real bay with your own settings, plugins and skills kept out, and the ledger recorded the model that answered (`TF_REAL_AGENTS=1 bun test test/acp.test.ts`).
 
-- **Claude Code over ACP** (`claude-acp`): tested against a fake ACP agent. It needs `npm install -g @agentclientprotocol/claude-agent-acp`.
-- **Agents in containers**: an ACP agent ran in a real container in the tests. For real agents, build `taktfab/agents:local` from `docker/agents.Dockerfile` (it downloads the CLIs) and mount each CLI's signed-in folder.
+**Agents in containers**: `taktfab/agents:local` builds (Node 22; Claude Code and its ACP bridge need it), and a timed-out agent's container now stops with it. A real vendor agent has not yet run in one, because each needs a sign-in it can use inside a container: Claude Code keeps its macOS login in the Keychain (use `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, listed in `runtime.agents.env`), and OpenCode's free models now refuse anonymous use.
 
 Codex and Gemini over ACP need `codex login` and a first `gemini` sign-in before they can do real work.
 
-The Cognee project graph and the Kaizen night shift are M2. There are 170 tests. The smolvm ones run where smolvm is installed and `oven/bun:1` is in its image cache. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`, and the real Cognee one only with `TF_COGNEE_URL=<url>`.
+The Cognee project graph and the Kaizen night shift are M2. There are 172 tests. The smolvm ones run where smolvm is installed and `oven/bun:1` is in its image cache. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`, and the real Cognee one only with `TF_COGNEE_URL=<url>`.
 
 Known limits:
 
 - By default, agent CLIs run on the host inside the bay clone and rely on their own sandbox modes. With `runtime.agents.in_bay: true` and the smolvm, docker or apple-container driver, each agent runs in its own container instead (see below); that needs the agent image built and each CLI signed in.
 - The smolvm driver is tested on real microVMs: a bay, an ACP agent in its own machine, and the whole Foreman loop. The Docker driver runs agents in a real container in the tests; full Docker and Apple `container` runs are not yet tested.
+- OpenCode 1.x (the version on npm, so the one in the agent image) keeps waiting after a provider error, such as a usage limit, instead of exiting; the run's timeout ends it.
 - "Merge" is a local `git merge`; there are no hosted pull requests yet.
 - Failed runs keep their bay in `.taktfab/bays/` for inspection; there is no cleanup command yet.
 

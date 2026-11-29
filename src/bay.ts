@@ -103,8 +103,10 @@ export function agentWrap(c: AgentContainer, workdir: string, extraMounts: strin
       "--", ...cmd,
     ];
   }
+  // --init: the agent is not PID 1, which ignores SIGTERM. Without it a timed-out
+  // agent's container keeps running, and so does the `run` client Taktfab waits on.
   return (cmd) => [
-    c.cli, "run", "--rm", "-i", "--network", c.network,
+    c.cli, "run", "--rm", "-i", "--init", "--network", c.network,
     "-v", `${workdir}:${workdir}`, "-w", workdir,
     ...[...c.mounts, ...extraMounts].flatMap((m) => ["-v", expand(m)]),
     ...c.env.flatMap((e) => ["-e", e]),
@@ -156,6 +158,12 @@ export function smolvmNet(network: string, allow: string[]): string[] {
     .flatMap((h) => (h.includes("*") ? ["--allow-host-pattern", h] : ["--allow-host", h]));
 }
 
+// virtiofs can serve a just-written host file from the guest's page cache (a cached
+// read keeps the old bytes for a moment), so every exec drops the guest's caches
+// first: verification runs right after an agent wrote on the host and must see it.
+// Best-effort: an image whose user is not root simply skips the drop.
+const SMOLVM_FRESH = "echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; ";
+
 /** A smolvm microVM with the clone at /work. Network is off unless runtime.defaults.network says otherwise. */
 async function smolvmBay(o: BayOpts, name: string, path: string, branch: string): Promise<Bay> {
   const vm = (sub: string, ...args: string[]) => ["smolvm", "machine", sub, "--name", name, ...args];
@@ -171,7 +179,7 @@ async function smolvmBay(o: BayOpts, name: string, path: string, branch: string)
   }
   return {
     id: o.runId, driver: "smolvm", isolated: true, workdir: path, branch,
-    exec: (command, timeoutMs) => sh([...vm("exec"), "-w", "/work", "--", "sh", "-lc", command], { timeoutMs }),
+    exec: (command, timeoutMs) => sh([...vm("exec"), "-w", "/work", "--", "sh", "-lc", SMOLVM_FRESH + command], { timeoutMs }),
     destroy: async () => {
       await sh([...vm("delete"), "--force"], { timeoutMs: 60_000 });
       removeBay(path);

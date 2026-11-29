@@ -3,7 +3,8 @@
 //   auth    refuse session/new as not signed in
 //   hang    never answer the prompt
 //   refuse  end the turn with stopReason "refusal"
-// It reports what the client answered in its message text.
+// It reports what the client answered in its message text. FAKE_REPORTED, if
+// set, is the model it names in usage_update, as claude-agent-acp does.
 const mode = process.env.FAKE_ACP ?? "build";
 const GOOD = "export const add = (a, b) => a + b;\n";
 let next = 1000;
@@ -29,12 +30,14 @@ async function prompt(id: number, p: any) {
   const far = await ask("session/request_permission", { sessionId: sid, toolCall: { toolCallId: "t4", title: "edit etc", kind: "edit", locations: [{ path: "/etc/hosts" }] }, options: opts });
   const term = await ask("terminal/create", { sessionId: sid, command: "ls" });
   say(sid, `write=${answer(w)} read=${r.result?.content === GOOD ? "same" : "differs"} escape=${answer(escape)} hook=${answer(hook)} `);
-  say(sid, `edit=${edit.result.outcome.optionId} exec=${exec.result.outcome.optionId} far=${far.result.outcome.optionId} term=${answer(term)} mode=${chosen} model=${model}`);
-  out({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 10, size: 100, cost: { amount: 0.25, currency: "USD" } } } });
+  say(sid, `edit=${edit.result.outcome.optionId} exec=${exec.result.outcome.optionId} far=${far.result.outcome.optionId} term=${answer(term)} mode=${chosen} model=${model} meta=${JSON.stringify(meta ?? null)}`);
+  const reported = process.env.FAKE_REPORTED ? { _meta: { "_claude/model": process.env.FAKE_REPORTED } } : {};
+  out({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 10, size: 100, cost: { amount: 0.25, currency: "USD" }, ...reported } } });
   out({ id, result: { stopReason: "end_turn", usage: { inputTokens: 120, outputTokens: 30, totalTokens: 150 } } });
 }
 
 let cwd = "";
+let meta: any;
 let chosen = "read-only";
 let model = process.env.FAKE_MODEL ?? "fake-1";
 let buf = "";
@@ -49,6 +52,7 @@ for await (const chunk of Bun.stdin.stream()) {
     if (m.method === "initialize") out({ id: m.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
     else if (m.method === "session/new") {
       cwd = m.params.cwd;
+      meta = m.params._meta;
       if (mode === "auth") out({ id: m.id, error: { code: -32000, message: "Authentication required" } });
       else out({ id: m.id, result: {
         sessionId: "s1",

@@ -3,11 +3,13 @@
 # It holds the agent CLIs and bun (for Taktfab's MCP gateway). It holds no
 # credentials: sign in to each CLI and mount its folder through
 # runtime.agents.mounts, for example "~/.codex:/root/.codex".
-FROM oven/bun:1
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates nodejs npm \
+# Node 22: Claude Code and claude-agent-acp need it, and Debian's own nodejs is older.
+FROM node:22-bookworm-slim
+COPY --from=oven/bun:1 /usr/local/bin/bun /usr/local/bin/bun
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 RUN npm install -g @anthropic-ai/claude-code @openai/codex @google/gemini-cli \
-      @zed-industries/codex-acp @agentclientprotocol/claude-agent-acp opencode-ai \
+      @agentclientprotocol/codex-acp @agentclientprotocol/claude-agent-acp opencode-ai \
  && npm cache clean --force
 # Commits inside the bay are made by Taktfab on the host, not by agents.
 RUN git config --system user.name "Taktfab agent" && git config --system user.email agent@taktfab.local

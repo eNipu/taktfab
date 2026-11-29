@@ -176,8 +176,13 @@ class OpenCode implements Harness {
     if (existsSync(git) && statSync(git).isDirectory() && !existsSync(join(git, "opencode"))) {
       writeFileSync(join(git, "opencode"), sha256(`taktfab-bay:${t.workdir}`).slice(0, 40));
     }
-    // --standalone: a private server that starts in the bay, not the shared service.
-    const args = ["opencode", "run", "--standalone", "--archived"];
+    // OpenCode 2's --standalone: a private server in the bay, not the shared service
+    // (1.x has none), and --archived keeps bay sessions out of your list. 1.x's
+    // --pure leaves your plugins out. Ask the CLI that will run which it has: the
+    // one in an agent image can be a different version from yours.
+    const help = await sh(t.wrap ? t.wrap(["opencode", "run", "--help"]) : ["opencode", "run", "--help"], { cwd: t.workdir, timeoutMs: 60_000 });
+    const offered = `${help.stdout}\n${help.stderr}`;
+    const args = ["opencode", "run", ...["--standalone", "--archived", "--pure"].filter((f) => new RegExp(`${f}\\b`).test(offered))];
     if (this.model) args.push("-m", this.model);
     args.push(t.prompt);
     const r = await sh(t.wrap ? t.wrap(args) : args, { cwd: t.workdir, timeoutMs: t.timeoutMs });

@@ -150,6 +150,16 @@ describe("claude-acp, and models chosen in the session", () => {
     expect(r.summary).toContain("model=fake-2");
     expect(r.model).toBe("fake-2");
   }, 30_000);
+  test("your own Claude settings stay out, and the model the agent reports wins over an alias", async () => {
+    process.env.FAKE_ACP = "build";
+    process.env.FAKE_REPORTED = "claude-sonnet-5-5";
+    try {
+      const r = await new AcpHarness(agent, "fake-2", ["bun", FAKE]).run(task(await demoRepo()));
+      expect(r.ok).toBe(true);
+      expect(r.summary).toContain('meta={"claudeCode":{"options":{"settingSources":[],"strictMcpConfig":true}}}');
+      expect(r.model).toBe("claude-sonnet-5-5");
+    } finally { delete process.env.FAKE_REPORTED; }
+  }, 30_000);
   test("a model the agent does not offer fails clearly, before the prompt", async () => {
     process.env.FAKE_ACP = "build";
     const r = await new AcpHarness(agent, "opus-99", ["bun", FAKE]).run(task(await demoRepo()));

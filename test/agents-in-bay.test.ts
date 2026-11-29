@@ -14,7 +14,7 @@ describe("agents in their own container", () => {
   test("the wrap: same-path bay mount, network, your mounts and env, then the command", () => {
     process.env.HOME = process.env.HOME ?? "/home/x";
     const w = agentWrap({ cli: "docker", image: "img:1", network: "bridge", mounts: ["~/.codex:/root/.codex"], env: ["OPENAI_API_KEY"] }, "/bays/r-1", ["/src:/src:ro"]);
-    expect(w(["codex", "exec", "hi"])).toEqual(["docker", "run", "--rm", "-i", "--network", "bridge", "-v", "/bays/r-1:/bays/r-1", "-w", "/bays/r-1",
+    expect(w(["codex", "exec", "hi"])).toEqual(["docker", "run", "--rm", "-i", "--init", "--network", "bridge", "-v", "/bays/r-1:/bays/r-1", "-w", "/bays/r-1",
       "-v", `${process.env.HOME}/.codex:/root/.codex`, "-v", "/src:/src:ro", "-e", "OPENAI_API_KEY", "img:1", "codex", "exec", "hi"]);
   });
 

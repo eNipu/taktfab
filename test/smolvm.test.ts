@@ -63,6 +63,27 @@ describe("smolvm driver", () => {
     expect(existsSync(bay.workdir)).toBe(false);
   }, 300_000);
 
+  test.skipIf(!HAVE)("a host write is visible to the next exec, even after the guest cached the file", async () => {
+    const repo = await demoRepo();
+    const state = tmp("tf-smol-");
+    const runId = `r-${Date.now().toString(36)}`;
+    const bay = await createBay({ driver: "smolvm", repo, stateDir: state, runId, base: "main", image: IMAGE, network: "none" });
+    try {
+      write(bay.workdir, { "tests/add.test.js": ADD_TEST, "src/math.js": "export const add = (a, b) => a - b;\n" });
+      // Each round runs the tests so the guest caches the current math.js, as a verify
+      // does, then rewrites it on the host and reads it back in a fresh exec.
+      for (let i = 1; i <= 5; i++) {
+        const next = i % 2 ? "export const add = (a, b) => a + b;\n" : "export const add = (a, b) => a - b;\n";
+        const want = i % 2 ? "a + b" : "a - b";
+        await bay.exec("bun test tests >/dev/null 2>&1", 60_000); // warm the guest's cache
+        write(bay.workdir, { "src/math.js": next });
+        expect((await bay.exec("cat src/math.js", 30_000)).stdout).toContain(want);
+        write(bay.workdir, { "src/math.js": next }); // same content again
+        expect((await bay.exec("cat src/math.js", 30_000)).stdout).toContain(want);
+      }
+    } finally { await bay.destroy(); }
+  }, 120_000);
+
   test.skipIf(!HAVE)("an ACP agent really runs in a microVM, and its file writes land in the bay", async () => {
     const repo = await demoRepo();
     const dir = join(import.meta.dir, "fixtures"), fixture = join(dir, "fake-acp-node.mjs");
