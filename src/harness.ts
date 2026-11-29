@@ -8,10 +8,11 @@
 //   gemini-cli        `gemini --acp` (src/acp.ts), own Google login
 //   claude-acp        `claude-agent-acp` (src/acp.ts), own Claude login
 //   opencode[:model]  `opencode run -m <model>` (e.g. opencode:ollama/qwen3-coder)
+//   native:<model>    Taktfab itself, over an OpenAI-compatible local API (Ollama et al.)
 //   scripted:<name>   deterministic functions, for tests and demos
 // Any harness takes a model as `harness@model`.
-import { existsSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { ACP_AGENTS, AcpHarness } from "./acp";
 import { sh, sha256, tail } from "./proc";
 
@@ -192,6 +193,87 @@ class OpenCode implements Harness {
   }
 }
 
+/**
+ * The native harness: Taktfab itself talks to a local model over an
+ * OpenAI-compatible API (Ollama, LM Studio, vLLM), no CLI in between, so it works
+ * in an agent image and on a machine with no vendor login. The model answers with
+ * text plus ```file <path> blocks; the harness applies those writes inside the bay
+ * only. Endpoint: TF_LOCAL_ENDPOINT, default Ollama's.
+ */
+const NATIVE_SYSTEM = `You are an agent in a sandboxed repository (the "bay"). Do the task with the files you have.
+
+To write or change a file, include a fenced block in your reply:
+
+\`\`\`file <path relative to the repo root>
+<exact full file content>
+\`\`\`
+
+Rules: paths must stay inside the repository (no ../, no absolute paths); write each file's full content, not a diff; keep changes minimal. Explain briefly in plain text outside the blocks.`;
+
+export class Native implements Harness {
+  id: string;
+  family: string;
+  endpoint: string;
+  constructor(public model?: string) {
+    this.id = model ? `native:${model}` : "native";
+    this.family = model ? familyOf("native", model) : "local";
+    this.endpoint = (process.env.TF_LOCAL_ENDPOINT ?? "http://127.0.0.1:11434/v1").replace(/\/$/, "");
+  }
+  async available() {
+    if (!this.model) return false;
+    try {
+      const r = await fetch(`${this.endpoint}/models`, { signal: AbortSignal.timeout(2000) });
+      const have: string[] = ((await r.json()) as any).data?.map((m: any) => String(m.id)) ?? [];
+      return have.includes(this.model) || have.includes(`${this.model}:latest`);
+    } catch { return false; }
+  }
+  async run(t: HarnessTask): Promise<HarnessResult> {
+    const t0 = performance.now();
+    if (!this.model) return { ok: false, summary: "native harness needs a model: native:<model>", costUsd: 0, destination: "nowhere (no model)", ms: 0 };
+    let r: Response;
+    try {
+      r = await fetch(`${this.endpoint}/chat/completions`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        signal: AbortSignal.timeout(t.timeoutMs ?? 120_000),
+        body: JSON.stringify({
+          model: this.model, temperature: 0.2, stream: false,
+          messages: [{ role: "system", content: NATIVE_SYSTEM }, { role: "user", content: t.prompt }],
+        }),
+      });
+    } catch (e: any) {
+      return { ok: false, summary: `native: ${this.model} at ${this.endpoint} unreachable: ${String(e?.message ?? e).slice(0, 200)}`, costUsd: 0, destination: "nowhere (endpoint down)", ms: Math.round(performance.now() - t0) };
+    }
+    if (!r.ok) return { ok: false, summary: `native: ${this.model} at ${this.endpoint}: HTTP ${r.status} ${(await r.text()).slice(0, 200)}`, costUsd: 0, destination: "nowhere (HTTP error)", ms: Math.round(performance.now() - t0) };
+    const j: any = await r.json();
+    const text = String(j.choices?.[0]?.message?.content ?? "").trim();
+    if (!text) return { ok: false, summary: `native: ${this.model} returned no text`, costUsd: 0, destination: this.endpoint, ms: Math.round(performance.now() - t0) };
+    const { summary, files, refused } = applyFileBlocks(text, t.workdir);
+    const usage = j.usage ?? {};
+    return {
+      ok: true, costUsd: 0, destination: `local model ${j.model ?? this.model} (${this.endpoint})`, ms: Math.round(performance.now() - t0),
+      summary: summary + (refused.length ? ` · refused paths: ${refused.join(", ")}` : ""),
+      tokensIn: usage.prompt_tokens, tokensOut: usage.completion_tokens, model: j.model ?? this.model, touched: files,
+    };
+  }
+}
+
+/** Apply ```file <path> blocks into the bay; anything outside the bay is refused. */
+export function applyFileBlocks(text: string, workdir: string): { summary: string; files: string[]; refused: string[] } {
+  const re = /```file\s+([^\n`]+)\n([\s\S]*?)```/g;
+  const files: string[] = [], refused: string[] = [];
+  let summary = text.replace(re, "");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const p = m[1]!.trim();
+    const target = resolve(workdir, p);
+    if (target !== workdir && !target.startsWith(workdir + "/")) { refused.push(p); continue; }
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, m[2]!.replace(/\n$/, "") + "\n");
+    files.push(p);
+  }
+  return { summary: summary.trim(), files, refused };
+}
+
 export type ScriptFn = (t: HarnessTask, attempt: number) => void | Promise<void>;
 
 export class Scripted implements Harness {
@@ -230,5 +312,6 @@ export function makeHarness(spec: string, model?: string): Harness {
   if (spec === "codex") return new Codex(model);
   if (ACP_AGENTS[spec]) return new AcpHarness(ACP_AGENTS[spec], model);
   if (spec === "opencode" || spec.startsWith("opencode:")) return new OpenCode(model ?? (spec.split(":").slice(1).join(":") || undefined));
-  throw new Error(`unknown harness "${spec}" (supported: claude-code, claude-acp, codex, codex-acp, gemini-cli, opencode[:model], scripted:<name>)`);
+  if (spec === "native" || spec.startsWith("native:")) return new Native(model ?? (spec.split(":").slice(1).join(":") || undefined));
+  throw new Error(`unknown harness "${spec}" (supported: claude-code, claude-acp, codex, codex-acp, gemini-cli, opencode[:model], native:<model>, scripted:<name>)`);
 }

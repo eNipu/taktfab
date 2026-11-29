@@ -19,7 +19,7 @@ A vendor-neutral, human-gated software factory: coding agents from different ven
   <a href="https://bun.sh"><img alt="Bun" src="https://img.shields.io/badge/Bun-%E2%89%A5%201.2.21-141414?logo=bun"></a>
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-141414?logo=typescript">
   <a href="package.json"><img alt="Dependencies" src="https://img.shields.io/badge/dependencies-0-C93A10"></a>
-  <a href="#status-and-roadmap"><img alt="Status" src="https://img.shields.io/badge/status-M0%20alpha-C93A10"></a>
+  <a href="#status-and-roadmap"><img alt="Status" src="https://img.shields.io/badge/status-M2%20alpha-C93A10"></a>
 </p>
 
 ---
@@ -350,7 +350,18 @@ All of M1 is built. **The memory index** ran against a real Cognee 1.6.11 server
 
 Codex and Gemini over ACP need `codex login` and a first `gemini` sign-in before they can do real work.
 
-The Cognee project graph and the Kaizen night shift are M2. There are 172 tests. The smolvm ones run where smolvm is installed and `oven/bun:1` is in its image cache. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`, and the real Cognee one only with `TF_COGNEE_URL=<url>`.
+**M2** adds shipping and operating. Done:
+
+- **Replay Bench** (`tfab bench`): every merged run becomes an eval case — goal, pre-merge commit, sealed tests, accepted diff. `tfab bench --against <arm>` replays the last N cases with a challenger in a throwaway bay and promotes it (`bench.promoted`) only if it beats the champion on the same cases.
+- **Flight Recorder**: `tfab replay <run>` re-runs a task fresh; `tfab fork <run> [--from step]` continues a run from a step (same bay when it is still on disk) with another agent; `tfab takeover <run>` stops the line and keeps the bay for you.
+- **Kaizen night shift** (`tfab kaizen [--apply]`): dedupes memories, decays never-recalled model memories, resolves contradictions (better evidence wins), and distils recurring patterns into skill PRs that wait for a person.
+- **Patch Pilot** (`tfab patch`): critical CVEs (with a package, at or above `patch_pilot.min_severity`) from the latest scans become runs that act at G2 and notify immediately (`patchpilot.acted`, undo with one `git revert`).
+- **Native harness** (`native:<model>`): Taktfab itself over an OpenAI-compatible local API — no CLI, works in an agent image; it applies the model's `​```file` blocks inside the bay only.
+- **Token router** (`tfab router serve`): one loopback OpenAI-compatible proxy that routes each model to the upstream that serves it (`providers:` in factory.yaml), falls back on failure, and records every call in the ledger.
+- **Cognee project graph** (`tfab graph`): repo markdown (docs, ADRs, AGENTS.md) plus ledger run traces, cognified into one `taktfab-project-graph-<project>` dataset.
+- **Gemba floor**: the cockpit's top section (`/api/floor`) — every run at its step, open gates, Andon, today's budget, fitness, bench champion, last Kaizen, Patch Pilot actions.
+
+There are 198 tests. The smolvm ones run where smolvm is installed and `oven/bun:1` is in its image cache. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`, and the real Cognee one only with `TF_COGNEE_URL=<url>`.
 
 Known limits:
 
@@ -360,7 +371,7 @@ Known limits:
 - "Merge" is a local `git merge`; there are no hosted pull requests yet.
 - Failed runs keep their bay in `.taktfab/bays/` for inspection; there is no cleanup command yet.
 
-**Next (M2):** a native harness, a token router across vendors, Replay Bench and champion/challenger routing, the Cognee project graph and the Kaizen night shift, Patch Pilot for critical CVEs, and the full Gemba floor view. See [BLUEPRINT.md](BLUEPRINT.md) and [docs/workstreams.md](docs/workstreams.md).
+**Next (M3):** "Sells" and "Scales" — marketing/sales roles with G4 gates, mobile approvals, Postgres + NATS swarm mode, Kata/Firecracker drivers, SSO/RBAC, Superplane integration, and the Ops role (Kamal/Coolify) with staging/canary. See [BLUEPRINT.md](BLUEPRINT.md) and [docs/workstreams.md](docs/workstreams.md).
 
 ## The vocabulary
 

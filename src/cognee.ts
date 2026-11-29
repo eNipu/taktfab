@@ -84,11 +84,26 @@ export class CogneeIndex implements MemoryIndex {
   }
 
   private async add(m: Memory) {
+    await this.addDocument(datasetName(m), `${m.id}.md`, `[${m.id}] ${m.text}`);
+  }
+
+  /** Add one document to a dataset (the project graph uses this for repo files and run traces). */
+  async addDocument(dataset: string, name: string, text: string) {
     const form = new FormData();
-    form.append("data", new File([`[${m.id}] ${m.text}`], `${m.id}.md`, { type: "text/markdown" }));
-    form.append("datasetName", datasetName(m));
+    form.append("data", new File([text], name, { type: "text/markdown" }));
+    form.append("datasetName", dataset);
     const r = await this.call("POST", "/api/v1/add", undefined, form);
-    if (r?.dataset_id) this.ids.set(datasetName(m), String(r.dataset_id));
+    if (r?.dataset_id) this.ids.set(dataset, String(r.dataset_id));
+  }
+
+  async cognifyDataset(dataset: string) {
+    return this.cognify([dataset]);
+  }
+
+  /** Delete a dataset by name, if it exists. Used to rebuild the project graph. */
+  async deleteDataset(name: string) {
+    const ds = await this.datasetId(name);
+    if (ds) { await this.call("DELETE", `/api/v1/datasets/${ds}`); this.ids.delete(name); }
   }
 
   private cognify(names: string[]) {

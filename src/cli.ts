@@ -3,6 +3,7 @@
 import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { driverAvailable } from "./bay";
+import type { ArmBench } from "./bench";
 import { type Config, DRIVERS, type Driver, loadConfig } from "./config";
 import { fitnessRows, observeOutcomes, summarize } from "./fitness";
 import { Foreman, type RunState } from "./foreman";
@@ -18,7 +19,7 @@ import { quotaStatus } from "./quota";
 import { makeScanner, SCANNERS } from "./security";
 import { serve } from "./server";
 
-const HELP = `tfab — your AI team, on takt (M1)
+const HELP = `tfab — your AI team, on takt (M2)
 
 Usage:
   tfab init                         write factory.yaml and .taktfab/ here
@@ -41,7 +42,22 @@ Usage:
   tfab memory pending | accept <id> | reject <id>     memory PRs
   tfab memory forget <id> [reason]
   tfab memory reindex               rebuild the memory index (Mem0) from the git repo
-  tfab up [--port 7070]             live cockpit on http://127.0.0.1:7070
+  tfab up [--port 7070]             live cockpit on http://127.0.0.1:7070 (Gemba floor at /)
+  tfab bench [--last N] [--against arm] [--json]
+                                    replay bench: the last N merged runs as eval cases;
+                                    --against replays them with a challenger and promotes it if it wins
+  tfab replay <run>                 Flight Recorder: the same task as a fresh run
+  tfab fork <run> [--from step]     fork a run at a step (default seal) and continue, e.g. another agent
+  tfab takeover <run>               stop the line on a run and keep its bay for yourself
+  tfab kaizen [--apply] [--days 30] [--json]
+                                    the night shift: dedupe, decay and contradict memories,
+                                    distil recurring patterns into skill PRs (--apply writes them)
+  tfab patch [--from run] [--repo .] [--test cmd --tests dir] [--dry]
+                                    Patch Pilot: critical CVEs from the latest scans become runs that
+                                    act at G2 and notify (patchpilot.acted), undo with git revert
+  tfab graph [--repo .] [--no-traces]
+                                    build the Cognee project graph (repo docs + run traces)
+  tfab router serve [--port 7171]   the token router as an OpenAI-compatible proxy on loopback
 
 Global flags: --config <factory.yaml> --driver local|docker|apple-container|smolvm`;
 
@@ -88,6 +104,14 @@ function printRun(r: RunState) {
   }
 }
 
+function printBench(table: ArmBench[]) {
+  if (!table.length) return console.log(C.dim("no bench results yet — tfab bench --against <arm> to replay the cases"));
+  console.log(C.bold(`${"arm".padEnd(32)} ${"n".padStart(3)} ${"pass".padStart(6)} ${"$ mean".padStart(8)} ${"s mean".padStart(7)}`));
+  for (const a of table) {
+    console.log(`${a.arm.padEnd(32)} ${String(a.n).padStart(3)} ${(a.passRate * 100).toFixed(0) + "%".padStart(6)} ${("$" + a.meanCostUsd.toFixed(2)).padStart(8)} ${(Math.round(a.meanMs / 1000) + "s").padStart(7)}${a === table[0] ? C.bold("  ★ champion") : ""}`);
+  }
+}
+
 function narrate(ledger: Ledger, run: () => string | undefined) {
   return ledger.subscribe((e) => {
     if (e.run !== run() && e.run !== "*") return;
@@ -107,6 +131,12 @@ function narrate(ledger: Ledger, run: () => string | undefined) {
       "run.failed": C.sig(`✗ failed at ${d.step}: ${d.error}`),
       "run.done": C.bold(`✓ done`),
       "quota.limited": C.sig(`  ⏸ ${d.pool} usage limit${d.resetsAt ? `, resets ${new Date(d.resetsAt).toLocaleTimeString()}` : ""}`),
+      "bench.result": `  bench ${d.case} → ${d.arm}: ${d.passed ? "PASS" : "fail"} · $${Number(d.costUsd ?? 0).toFixed(2)}`,
+      "bench.promoted": C.sig(`  ★ ${d.arm} promoted on the replay bench (pass ${Math.round(d.passRate * 100)}%)`),
+      "patchpilot.acted": C.sig(`  ⚠ patch pilot acted: ${d.vuln} in ${d.package} (risk ${d.risk}) — undo: ${d.undo}`),
+      "run.replayed": `  replayed from ${d.from}`,
+      "run.forked": `  forked from ${d.from} (copied: ${(d.copied ?? []).join(", ")})`,
+      "run.taken_over": C.sig(`  taken over by ${d.by} — the bay is kept for you`),
       "memory.recalled": C.dim(`  memory: ${d.ids?.length} for the ${d.role} (${d.tokens} tokens)`),
       "memory.written": d.duplicateOf ? C.dim(`  memory: already known (${d.duplicateOf})`) : `  memory: ${d.pending ? `memory PR ${d.id} (${d.why}) · tfab memory accept ${d.id}` : `remembered ${d.id}`} ${C.dim(`(${d.scope}, ${d.trust})`)}`,
     };
@@ -176,7 +206,7 @@ async function main() {
     return;
   }
 
-  const { cfg, ledger, foreman, commentator } = await open(flags, ["task", "approve", "reject", "resume", "up", "status"].includes(cmd));
+  const { cfg, ledger, foreman, commentator } = await open(flags, ["task", "approve", "reject", "resume", "up", "status", "kaizen", "replay", "fork", "patch"].includes(cmd));
 
   if (cmd === "memory") {
     const cortex = foreman.cortex;
@@ -363,6 +393,107 @@ async function main() {
     }
     const d = foreman.daily();
     console.log(C.dim(`\ntoday (${d.day}): $${d.spentUsd.toFixed(2)} of $${d.limitUsd.toFixed(2)} daily budget`));
+    return;
+  }
+
+  if (cmd === "bench") {
+    const { benchCases, benchTable, runBench } = await import("./bench");
+    if (typeof flags.against === "string") {
+      const last = Number(typeof flags.last === "string" ? flags.last : 20);
+      const r = await runBench(cfg, ledger, foreman, { against: flags.against, last });
+      for (const res of r.results) console.log(`  ${res.case} → ${res.arm}: ${res.passed ? "PASS" : "fail"} · $${res.costUsd.toFixed(2)} · ${Math.round(res.ms / 1000)}s${res.error ? C.dim(` · ${res.error.slice(0, 80)}`) : ""}`);
+      printBench(r.table);
+      console.log(r.promoted ? C.sig(`  ★ promoted: ${flags.against} beats the champion on the same cases (bench.promoted)`) : C.dim(`  ${flags.against} is not promoted`));
+      return;
+    }
+    const cases = await benchCases(foreman, Number(typeof flags.last === "string" ? flags.last : 20));
+    if (flags.json) return console.log(JSON.stringify({ cases, table: benchTable(ledger) }, null, 2));
+    console.log(C.bold(`${cases.length} bench case(s) from merged runs`));
+    for (const c of cases) console.log(`  ${c.run}  ${C.dim(c.base.slice(0, 10))}  ${c.goal.slice(0, 70)}`);
+    printBench(benchTable(ledger));
+    return;
+  }
+
+  if (cmd === "replay" || cmd === "fork" || cmd === "takeover") {
+    const run = pos[1];
+    if (!run) { console.error(`usage: tfab ${cmd} <run>${cmd === "fork" ? " [--from step]" : ""}`); process.exit(2); }
+    if (cmd === "takeover") return printRun(foreman.takeover(run, "cli"));
+    let id: string | undefined;
+    const stop = narrate(ledger, () => id);
+    id = cmd === "replay" ? await foreman.replay(run) : await foreman.fork(run, (typeof flags.from === "string" ? flags.from : "seal") as any);
+    console.log(C.bold(`${cmd} ${run} → run ${id}`));
+    const s = await foreman.run(id);
+    stop();
+    console.log();
+    printRun(s);
+    if (s.status === "failed") process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === "kaizen") {
+    if (!foreman.cortex) { console.error("memory is off (memory.enabled: false)"); process.exit(1); }
+    const { kaizenNight } = await import("./kaizen");
+    const days = Number(typeof flags.days === "string" ? flags.days : 30);
+    const { plan, applied } = await kaizenNight(foreman.cortex, ledger, commentator, { apply: !!flags.apply, unusedDays: days });
+    if (flags.json) return console.log(JSON.stringify({ plan, applied }, null, 2));
+    console.log(C.bold(`kaizen night shift: ${plan.total} memories, ${plan.recalled} recalled`));
+    for (const d of plan.drops) console.log(`  ${C.sig("-")} ${d.id} ${C.dim(`(${d.kind}: ${d.reason})`)}`);
+    for (const s of plan.skills) console.log(`  ${C.bold("★")} skill "${s.tag}" from ${s.from.join(", ")}`);
+    if (!applied) return console.log(C.dim("dry run — nothing written; tfab kaizen --apply to apply"));
+    console.log(`applied: ${applied.forgotten.length} forgotten, ${applied.skills.length} skill PR(s) ${C.dim("(awaiting review)")}`);
+    return;
+  }
+
+  if (cmd === "patch") {
+    const { latestFindings, patchTasks } = await import("./patchpilot");
+    const from = typeof flags.from === "string" ? flags.from : undefined;
+    const minSev = String(cfg.raw?.patch_pilot?.min_severity ?? "critical").toLowerCase();
+    const findings = latestFindings(ledger, from);
+    const tasks = patchTasks(findings, minSev as any);
+    if (flags.json) return console.log(JSON.stringify({ findings: findings.length, tasks }, null, 2));
+    if (!tasks.length) return console.log(`No patch-pilot tasks in ${findings.length} finding(s) (min severity ${minSev}).`);
+    for (const t of tasks) console.log(`${C.sig("⚠")} ${t.vuln} in ${t.package} (${t.severity}) — ${t.goal}`);
+    if (flags.dry) return;
+    for (const t of tasks) {
+      const src = from ? foreman.state(from) : undefined;
+      const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+      const testCmd = typeof flags.test === "string" ? flags.test : src?.spec.testCmd;
+      const testDir = typeof flags.tests === "string" ? flags.tests : src?.spec.testDir;
+      if (!testCmd || !testDir) { console.error("need --test <cmd> --tests <dir> (or --from a run that has them)"); process.exit(2); }
+      const id = await foreman.start({
+        goal: t.goal, repo, testCmd, testDir, scope: t.scope, env: "prod",
+        tester: src?.spec.tester, builder: src?.spec.builder,
+        patchPilot: { vuln: t.vuln, package: t.package, severity: t.severity },
+      });
+      console.log(C.bold(`run ${id}`) + C.dim(" · patch pilot · acts at G2, then notifies"));
+      const s = await foreman.run(id);
+      printRun(s);
+    }
+    return;
+  }
+
+  if (cmd === "graph") {
+    const ix = cfg.memory.index;
+    if (ix?.kind !== "cognee") { console.error("the project graph needs memory.index.kind: cognee (with url)"); process.exit(1); }
+    const { CogneeIndex } = await import("./cognee");
+    const { buildProjectGraph } = await import("./graph");
+    const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+    const cognee = new CogneeIndex(ix.url, { apiKey: ix.apiKey, user: ix.user, password: ix.password });
+    const b = await buildProjectGraph(cognee, ledger, repo, { withTraces: !flags["no-traces"] });
+    console.log(`project graph ${C.bold(b.dataset)}: ${b.files} repo file(s), ${b.traces} run trace(s), cognified`);
+    return;
+  }
+
+  if (cmd === "router") {
+    if (pos[1] !== "serve") { console.error("usage: tfab router serve [--port 7171]"); process.exit(2); }
+    const { TokenRouter, upstreamsFromConfig } = await import("./tokenrouter");
+    const ups = upstreamsFromConfig(cfg.raw);
+    if (!ups.length) { console.error("no providers configured (providers.local / providers.<name> with endpoint)"); process.exit(1); }
+    const router = new TokenRouter(ups, ledger);
+    const port = Number(typeof flags.port === "string" ? flags.port : 7171);
+    const srv = router.serve(port);
+    console.log(`${C.bold("token router")} → http://${srv.hostname}:${srv.port}/v1  ${C.dim(`upstreams: ${ups.map((u) => `${u.name} (${u.models.join(",") || "*"})`).join(", ")} · every call in the ledger`)}`);
+    console.log(C.dim("point agents at it: TF_LOCAL_ENDPOINT=http://127.0.0.1:" + srv.port + "/v1 tfab task ... --builder native:<model>"));
     return;
   }
 

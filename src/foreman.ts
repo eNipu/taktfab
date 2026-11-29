@@ -2,7 +2,7 @@
 //   kit → bay → seal → build (+verify) → gate → merge
 // LLMs only do the work *inside* seal and build. Every transition is an
 // event in the ledger, so a run resumes exactly where it stopped.
-import { agentWrap, createBay, removeBay, type Bay } from "./bay";
+import { agentWrap, createBay, removeBay, reopenBay, type Bay } from "./bay";
 import type { Config } from "./config";
 import { armKey, classify, fitnessRows } from "./fitness";
 import { familyOf, type Harness, type HarnessResult, makeHarness } from "./harness";
@@ -34,6 +34,8 @@ export interface TaskSpec {
   env?: "dev" | "staging" | "prod";
   tester?: string;
   builder?: string;
+  /** Set by Patch Pilot: this run fixes a critical CVE and acts at G2, then notifies (patchpilot.acted). */
+  patchPilot?: { vuln: string; package: string; severity: string };
 }
 
 export const STEPS = ["kit", "bay", "seal", "build", "scan", "gate", "merge"] as const;
@@ -186,6 +188,45 @@ export class Foreman {
 
   release(run?: string, by = "human") {
     this.ledger.append(run ?? "*", "andon.released", { by });
+  }
+
+  // ---------- Flight Recorder: replay, fork, take over ----------
+
+  /** Replay: the same task spec as a fresh run (a new id, a clean ledger trail linked by run.replayed). */
+  async replay(runId: string): Promise<string> {
+    const s = this.state(runId);
+    const id = await this.start({ ...s.spec });
+    this.ledger.append(id, "run.replayed", { from: runId });
+    return id;
+  }
+
+  /**
+   * Fork: the same spec and every done step up to `upTo` (never the merge), then
+   * continue from there — e.g. retry the build with another agent. When the
+   * original bay is still on disk the fork continues in it, sealed tests included.
+   */
+  async fork(runId: string, upTo: Step = "seal"): Promise<string> {
+    const s = this.state(runId);
+    const id = await this.start({ ...s.spec });
+    const bayAlive = !!s.done.bay?.path && existsSync(s.done.bay.path);
+    const copied: string[] = [];
+    for (const st of STEPS) {
+      if (!(st in s.done)) break;
+      if (STEPS.indexOf(st) > STEPS.indexOf(upTo)) break;
+      if (st === "merge") break;
+      if ((st === "bay" || st === "seal") && !bayAlive) break; // a fresh bay has neither the workspace nor the sealed tests
+      this.ledger.append(id, "step.done", { step: st, ...s.done[st], ...(st === "bay" ? { bayRun: runId } : {}) });
+      copied.push(st);
+    }
+    this.ledger.append(id, "run.forked", { from: runId, copied, upTo, bayAlive });
+    return id;
+  }
+
+  /** Take over a run: Andon on it, and the bay is kept on disk for a human to work in. */
+  takeover(runId: string, by = "human"): RunState {
+    this.ledger.append(runId, "run.taken_over", { by });
+    this.andon(runId, by);
+    return this.state(runId);
   }
 
   // ---------- projections ----------
@@ -621,6 +662,17 @@ export class Foreman {
     });
     const title = `Merge "${s.spec.goal.slice(0, 60)}" (${files.length} files, risk ${risk.score})`;
     const gate = this.openGate(s.id, "G2", title, risk.score, risk.reasons);
+    if (s.spec.patchPilot) {
+      // Patch Pilot (BLUEPRINT §7): a critical CVE does not wait at the gate. It
+      // acts, then tells you immediately; undo is one `git revert` of the merge.
+      this.ledger.append(s.id, "gate.approved", { gate, by: "patch-pilot (act, then notify)" });
+      this.ledger.append(s.id, "patchpilot.acted", {
+        vuln: s.spec.patchPilot.vuln, package: s.spec.patchPilot.package, severity: s.spec.patchPilot.severity,
+        risk: risk.score, reasons: risk.reasons, files: files.slice(0, 10),
+        undo: `git revert the merge commit of run ${s.id}`,
+      });
+      return { risk: risk.score, approvedBy: "patch-pilot", files };
+    }
     if (risk.score < this.cfg.g2AutoBelow) {
       this.ledger.append(s.id, "gate.approved", { gate, by: `policy (risk ${risk.score} < ${this.cfg.g2AutoBelow})` });
       return { risk: risk.score, approvedBy: "policy", files };
@@ -633,7 +685,7 @@ export class Foreman {
     const cur = await gitOk(["rev-parse", "--abbrev-ref", "HEAD"], repo);
     if (cur !== s.base) throw new Error(`cannot merge: ${repo} is on "${cur}", expected "${s.base}"`);
     if ((await git(["diff", "--quiet", "HEAD"], repo)).code !== 0) throw new Error(`cannot merge: ${repo} has uncommitted changes`);
-    const branch = `taktfab/${s.id}`;
+    const branch = s.done.bay?.branch ?? `taktfab/${s.id}`; // a fork continues on the original bay's branch
     // Bring the run's branch home from the bay clone, then merge it.
     const bayPath = this.bays.get(s.id)?.workdir ?? s.done.bay?.path;
     if (bayPath && existsSync(bayPath)) await gitOk(["fetch", "--quiet", bayPath, `+${branch}:${branch}`], repo);
@@ -706,6 +758,13 @@ export class Foreman {
   private async getBay(s: RunState): Promise<Bay> {
     const have = this.bays.get(s.id);
     if (have) return have;
+    const doneBay = s.done.bay;
+    if (doneBay?.path && doneBay.bayRun && existsSync(doneBay.path)) {
+      // a forked run continues in the bay the original run created
+      const bay = reopenBay(s.id, doneBay.bayRun, doneBay);
+      this.bays.set(s.id, bay);
+      return bay;
+    }
     const bay = await createBay({
       driver: this.cfg.driver, repo: s.spec.repo, stateDir: this.cfg.stateDir, runId: s.id, base: s.base,
       sparse: s.done.kit?.sparse ?? [], image: this.cfg.image, network: this.cfg.network, egressAllow: this.cfg.egressAllow,

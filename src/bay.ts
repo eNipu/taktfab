@@ -119,6 +119,42 @@ export function removeBay(path: string) {
   rmSync(path, { recursive: true, force: true });
 }
 
+/**
+ * Reopen a bay another run created: a fork (`tfab fork`) continues in the same
+ * workspace, with the same machine or container, when the original bay is still
+ * on disk. `bayRun` is the run that created it; its machine is named after it.
+ */
+export function reopenBay(runId: string, bayRun: string, done: { path: string; branch: string; driver: Driver }): Bay {
+  const name = `tf-${bayRun}`.toLowerCase();
+  if (done.driver === "local") {
+    return {
+      id: runId, driver: "local", isolated: false, workdir: done.path, branch: done.branch,
+      exec: (command, timeoutMs) => sh(["sh", "-c", command], { cwd: done.path, timeoutMs }),
+      destroy: async () => removeBay(done.path),
+    };
+  }
+  if (done.driver === "smolvm") {
+    return {
+      id: runId, driver: "smolvm", isolated: true, workdir: done.path, branch: done.branch,
+      exec: (command, timeoutMs) => sh(["smolvm", "machine", "exec", "--name", name, "-w", "/work", "--", "sh", "-lc", SMOLVM_FRESH + command], { timeoutMs }),
+      destroy: async () => {
+        await sh(["smolvm", "machine", "delete", "--name", name, "--force"], { timeoutMs: 60_000 });
+        removeBay(done.path);
+      },
+    };
+  }
+  const cli = done.driver === "docker" ? "docker" : "container";
+  return {
+    id: runId, driver: done.driver, isolated: true, workdir: done.path, branch: done.branch,
+    exec: (command, timeoutMs) => sh([cli, "exec", name, "sh", "-lc", `cd /work && ${command}`], { timeoutMs }),
+    destroy: async () => {
+      if (cli === "docker") await sh(["docker", "rm", "-f", name]);
+      else { await sh(["container", "stop", name]); await sh(["container", "delete", name]); }
+      removeBay(done.path);
+    },
+  };
+}
+
 export async function createBay(o: BayOpts): Promise<Bay> {
   const { path, branch } = await prepareClone(o);
   if (o.driver === "local") {

@@ -4,10 +4,31 @@
 import { Commentator } from "./commentator";
 import type { Config } from "./config";
 import { statusLine } from "./commentator";
+import { benchTable } from "./bench";
 import { fitnessRows, summarize } from "./fitness";
 import { dataFlow } from "./flow";
+import { STEPS, type Foreman } from "./foreman";
 import { quotaStatus } from "./quota";
-import type { Foreman } from "./foreman";
+
+/** The Gemba floor: the whole line at a glance — every run at its step, what is
+ *  waiting, what the line spent today, which agent is winning, the bench, Kaizen. */
+export function floorData(foreman: Foreman, cfg: Config) {
+  const runs = foreman.runs();
+  const byStatus: Record<string, number> = {};
+  for (const r of runs) byStatus[r.status] = (byStatus[r.status] ?? 0) + 1;
+  return {
+    steps: STEPS.map((step) => ({ step, runs: runs.filter((r) => r.current === step && (r.status === "running" || r.status === "waiting")).map((r) => ({ id: r.id, goal: r.spec.goal, status: r.status })) })),
+    byStatus,
+    gates: foreman.openGates(),
+    andon: runs.some((r) => r.status === "stopped"),
+    daily: foreman.daily(),
+    quota: quotaStatus(foreman.ledger, cfg.quotas).filter((q) => q.source === "subscription"),
+    fitness: summarize(fitnessRows(foreman.ledger)),
+    bench: benchTable(foreman.ledger),
+    kaizen: foreman.ledger.eventsOfType(["kaizen.applied"]).at(-1)?.data ?? null,
+    patchpilot: foreman.ledger.eventsOfType(["patchpilot.acted"]).slice(-5).map((e) => ({ run: e.run, ...e.data })),
+  };
+}
 
 export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = new Commentator()) {
   const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
@@ -69,6 +90,7 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
           } catch (e: any) { return json({ error: String(e?.message ?? e) }, 400); }
         },
       },
+      "/api/floor": () => json(floorData(foreman, cfg)),
       "/api/andon": {
         POST: async (req) => {
           if (!guarded(req)) return json({ error: "missing X-Taktfab header" }, 403);
@@ -109,6 +131,7 @@ button.andon.on{background:var(--signal);color:var(--on-signal)}button:focus-vis
 </style></head><body><main>
 <header><div><h1>taktfab · {{NAME}}</h1><div class="mono muted" id="audit">audit chain: …</div></div>
 <button class="andon" id="andon" onclick="andon()">Andon · stop the line</button></header>
+<h2>Gemba · the floor</h2><div class="mono muted" id="floorline"></div><div id="floor"></div>
 <h2>Jidoka · waiting on you</h2><div id="gates"></div>
 <h2>Runs</h2><div id="runs"></div>
 <h2>Fitness ledger · which agent wins which task</h2><div class="mono muted" id="daily"></div><div id="quota"></div><div id="fitness"></div>
@@ -122,6 +145,13 @@ let stopped = false;
 async function load() {
   const s = await (await fetch("/api/state")).json();
   document.getElementById("audit").textContent = "audit chain: " + (s.audit.ok ? "verified · " + s.audit.count + " events" : "BROKEN at " + s.audit.brokenAt);
+  const fl = await (await fetch("/api/floor")).json();
+  document.getElementById("floorline").textContent = "today " + fl.daily.day + ": $" + fl.daily.spentUsd.toFixed(2) + " of $" + fl.daily.limitUsd.toFixed(2)
+    + " · " + Object.entries(fl.byStatus).map(([k, v]) => v + " " + k).join(", ") + (fl.andon ? " · ANDON PULLED" : "")
+    + (fl.bench.length ? " · bench champion: " + fl.bench[0].arm + " (" + Math.round(fl.bench[0].passRate * 100) + "%)" : "")
+    + (fl.kaizen ? " · last kaizen: " + fl.kaizen.forgotten + " forgotten, " + fl.kaizen.skills.length + " skill PR(s)" : "");
+  document.getElementById("floor").innerHTML = fl.steps.map(st => '<div class="row"><span class="mono">' + esc(st.step) + ' (' + st.runs.length + ')</span><span class="grow">' + (st.runs.map(r => esc(r.id) + " " + esc(r.goal.slice(0, 60))).join(" · ") || '<span class="muted">idle</span>') + '</span></div>').join("")
+    + (fl.patchpilot.length ? '<div class="row"><span class="mono" style="color:var(--signal)">patch pilot acted</span><span class="grow">' + fl.patchpilot.map(p => esc(p.run) + ": " + esc(p.vuln) + " in " + esc(p.package) + " (risk " + p.risk + ")").join(" · ") + '</span></div>' : "");
   stopped = s.runs.some(r => r.status === "stopped");
   const a = document.getElementById("andon"); a.classList.toggle("on", stopped); a.textContent = stopped ? "Resume the line" : "Andon · stop the line";
   document.getElementById("gates").innerHTML = s.gates.length ? s.gates.map(g => '<div class="row"><span class="mono">' + esc(g.kind) + ' · risk ' + esc(g.risk ?? "—") + '</span><span class="grow">' + esc(g.title) + (g.reasons?.length ? '<br><span class="muted">' + esc(g.reasons.join(" · ")) + '</span>' : '') + '</span><button class="primary" onclick="act(\\'' + g.id + '\\',\\'approve\\')">Approve</button><button onclick="act(\\'' + g.id + '\\',\\'reject\\')">Reject</button></div>').join("") : '<div class="empty">Nothing is waiting on you.</div>';
