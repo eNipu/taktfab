@@ -4,6 +4,8 @@
 import { Commentator } from "./commentator";
 import type { Config } from "./config";
 import { statusLine } from "./commentator";
+import type { GrowthLine } from "./growth";
+import { authorizeUrl, discover, exchangeCode, pkce, roleFromClaims, signSession, verifyIdToken, verifySession } from "./oidc";
 import { benchTable } from "./bench";
 import { fitnessRows, summarize } from "./fitness";
 import { dataFlow } from "./flow";
@@ -12,7 +14,7 @@ import { quotaStatus } from "./quota";
 
 /** The Gemba floor: the whole line at a glance — every run at its step, what is
  *  waiting, what the line spent today, which agent is winning, the bench, Kaizen. */
-export function floorData(foreman: Foreman, cfg: Config) {
+export function floorData(foreman: Foreman, cfg: Config, growth: GrowthLine | null = null) {
   const runs = foreman.runs();
   const byStatus: Record<string, number> = {};
   for (const r of runs) byStatus[r.status] = (byStatus[r.status] ?? 0) + 1;
@@ -27,20 +29,77 @@ export function floorData(foreman: Foreman, cfg: Config) {
     bench: benchTable(foreman.ledger),
     kaizen: foreman.ledger.eventsOfType(["kaizen.applied"]).at(-1)?.data ?? null,
     patchpilot: foreman.ledger.eventsOfType(["patchpilot.acted"]).slice(-5).map((e) => ({ run: e.run, ...e.data })),
+    growth: growth ? { drafts: growth.drafts(), outbound: growth.outbound() } : null,
   };
 }
 
-export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = new Commentator()) {
+type Role = "viewer" | "approver" | "admin";
+const ROLE_RANK: Record<Role, number> = { viewer: 1, approver: 2, admin: 3 };
+
+/** Bearer-token auth with roles (M3 "Scales"). With no auth.tokens configured the
+ *  cockpit stays open on loopback (the M0 default); once tokens exist, everything
+ *  is fail-closed. The SSE stream takes the token as ?token= (EventSource cannot
+ *  set headers). The X-Taktfab header stays as the CSRF layer for browser POSTs. */
+function authz(cfg: Config, req: Request, min: Role): { ok: boolean; by?: string } {
+  const tokens = cfg.auth.tokens;
+  const oidc = cfg.auth.oidc;
+  if (!tokens.length && !oidc) return { ok: true }; // M0 default: open on loopback
+  const h = req.headers.get("authorization") ?? "";
+  const tok = h.startsWith("Bearer ") ? h.slice(7).trim() : new URL(req.url).searchParams.get("token") ?? "";
+  const t = tokens.find((x) => x.token === tok);
+  if (t && ROLE_RANK[t.role] >= ROLE_RANK[min]) return { ok: true, by: t.name };
+  // SSO session cookie (set by /callback after OIDC login)
+  const m = /tfab_session=([^;]+)/.exec(req.headers.get("cookie") ?? "");
+  if (m) {
+    const p = verifySession(m[1]!, cfg.auth.sessionSecret);
+    if (p && ROLE_RANK[p.role as Role] >= ROLE_RANK[min]) return { ok: true, by: String(p.sub ?? "sso") };
+  }
+  return { ok: false };
+}
+
+export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = new Commentator(), growth: GrowthLine | null = null) {
   const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
   const guarded = (req: Request) => req.headers.get("x-taktfab") === "1";
+  const denied = () => json({ error: "unauthorized: Bearer token from auth.tokens, or sign in via /login (auth.oidc)" }, 401);
+  // OIDC login state: state → PKCE verifier (10 min TTL), single process
+  const pending = new Map<string, { verifier: string; at: number }>();
 
   return Bun.serve({
     hostname: "127.0.0.1",
     port,
     idleTimeout: 0,
     routes: {
-      "/": () => new Response(PAGE.replace("{{NAME}}", escapeHtml(cfg.name)), { headers: { "content-type": "text/html; charset=utf-8" } }),
-      "/api/state": async () => {
+      "/": () => new Response(PAGE.replace("{{NAME}}", escapeHtml(cfg.name)).replace("{{SSO}}", cfg.auth.oidc ? '<a href="/login" style="color:inherit">Sign in with SSO</a>' : ""), { headers: { "content-type": "text/html; charset=utf-8" } }),
+      "/login": async () => {
+        const o = cfg.auth.oidc;
+        if (!o) return json({ error: "auth.oidc is not configured" }, 400);
+        try {
+          const disc = await discover(o.issuer);
+          const state = crypto.randomUUID();
+          const { verifier, challenge } = pkce();
+          pending.set(state, { verifier, at: Date.now() });
+          return new Response(null, { status: 302, headers: { location: authorizeUrl(disc, { clientId: o.clientId, redirectUri: o.redirectUri, state, challenge }) } });
+        } catch (e: any) { return json({ error: String(e?.message ?? e) }, 502); }
+      },
+      "/callback": async (req) => {
+        const o = cfg.auth.oidc;
+        if (!o) return json({ error: "auth.oidc is not configured" }, 400);
+        const q = new URL(req.url).searchParams;
+        const state = q.get("state") ?? "";
+        const p = pending.get(state);
+        if (!p || Date.now() - p.at > 600_000) return json({ error: "bad or expired state" }, 400);
+        pending.delete(state);
+        try {
+          const disc = await discover(o.issuer);
+          const tok = await exchangeCode(disc, { code: q.get("code") ?? "", redirectUri: o.redirectUri, clientId: o.clientId, clientSecret: o.clientSecret, verifier: p.verifier });
+          const claims = await verifyIdToken(disc, tok.id_token, { clientId: o.clientId });
+          const role = roleFromClaims(claims, o);
+          const session = signSession({ sub: claims.sub, name: claims.name ?? claims.preferred_username ?? claims.sub, role, exp: Math.floor(Date.now() / 1000) + 8 * 3600 }, cfg.auth.sessionSecret);
+          return new Response(null, { status: 302, headers: { location: "/", "set-cookie": `tfab_session=${session}; Path=/; HttpOnly; SameSite=Lax` } });
+        } catch (e: any) { return json({ error: String(e?.message ?? e) }, 401); }
+      },
+      "/api/state": async (req) => {
+        if (!authz(cfg, req, "viewer").ok) return denied();
         const runs = foreman.runs().reverse().map((r) => ({
           id: r.id, goal: r.spec.goal, status: r.status, step: r.current, costUsd: r.costUsd, budgetUsd: r.budgetUsd,
           attempts: r.done.build?.attempts ?? null, warnings: r.warnings, error: r.error, driver: r.done.bay?.driver ?? cfg.driver,
@@ -54,6 +113,7 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
       "/api/memory/:id/:action": {
         POST: async (req) => {
           if (!guarded(req)) return json({ error: "missing X-Taktfab header" }, 403);
+          if (!authz(cfg, req, "approver").ok) return denied();
           if (!foreman.cortex) return json({ error: "memory is off" }, 400);
           const { id, action } = req.params;
           try {
@@ -64,6 +124,7 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
         },
       },
       "/api/events": (req) => {
+        if (!authz(cfg, req, "viewer").ok) return denied();
         let last = foreman.ledger.events().at(-1)?.seq ?? 0;
         let timer: ReturnType<typeof setInterval>;
         const stream = new ReadableStream({
@@ -82,6 +143,8 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
       "/api/gates/:id/:action": {
         POST: async (req) => {
           if (!guarded(req)) return json({ error: "missing X-Taktfab header" }, 403);
+          const a = authz(cfg, req, "approver");
+          if (!a.ok) return denied();
           const { id, action } = req.params;
           try {
             if (action === "approve") { foreman.approve(id, "cockpit").catch((e) => console.error(e)); return json({ ok: true }, 202); }
@@ -90,10 +153,11 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
           } catch (e: any) { return json({ error: String(e?.message ?? e) }, 400); }
         },
       },
-      "/api/floor": () => json(floorData(foreman, cfg)),
+      "/api/floor": (req) => (authz(cfg, req, "viewer").ok ? json(floorData(foreman, cfg, growth)) : denied()),
       "/api/andon": {
         POST: async (req) => {
           if (!guarded(req)) return json({ error: "missing X-Taktfab header" }, 403);
+          if (!authz(cfg, req, "approver").ok) return denied();
           const body: any = await req.json().catch(() => ({}));
           if (body.release) {
             foreman.release(body.run, "cockpit");
@@ -129,10 +193,11 @@ button.andon.on{background:var(--signal);color:var(--on-signal)}button:focus-vis
 .status{font-family:ui-monospace,monospace;font-size:12px}.s-waiting,.s-failed,.s-stopped{color:var(--signal)}
 .grow{flex:1 1 280px;min-width:0}.empty{padding:12px 0;color:var(--muted)}
 </style></head><body><main>
-<header><div><h1>taktfab · {{NAME}}</h1><div class="mono muted" id="audit">audit chain: …</div></div>
+<header><div><h1>taktfab · {{NAME}}</h1><div class="mono muted" id="audit">audit chain: …</div></div><div>{{SSO}}</div>
 <button class="andon" id="andon" onclick="andon()">Andon · stop the line</button></header>
 <h2>Gemba · the floor</h2><div class="mono muted" id="floorline"></div><div id="floor"></div>
 <h2>Jidoka · waiting on you</h2><div id="gates"></div>
+<h2>Growth line · launch kits & outbound (G4)</h2><div id="growth"></div>
 <h2>Runs</h2><div id="runs"></div>
 <h2>Fitness ledger · which agent wins which task</h2><div class="mono muted" id="daily"></div><div id="quota"></div><div id="fitness"></div>
 <h2>Memory · what the factory remembers</h2><div class="mono muted" id="memcount"></div><div id="memory"></div>
@@ -142,10 +207,22 @@ button.andon.on{background:var(--signal);color:var(--on-signal)}button:focus-vis
 <script>
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let stopped = false;
+// auth.tokens (RBAC): the token lives in sessionStorage, taken from the URL hash
+// (#token=…) once, or prompted on the first 401. Mobile: open the cockpit with the
+// hash on your phone, then approve gates with one tap.
+const tok = () => sessionStorage.getItem("tfab_token") || "";
+if (location.hash.indexOf("#token=") === 0) { sessionStorage.setItem("tfab_token", decodeURIComponent(location.hash.slice(7))); history.replaceState(null, "", location.pathname); }
+const H = () => (tok() ? { "authorization": "Bearer " + tok() } : {});
+async function jfetch(url, init) {
+  init = init || {};
+  const r = await fetch(url, Object.assign({}, init, { headers: Object.assign({}, H(), init.headers || {}) }));
+  if (r.status === 401 && !init._retry) { const t = prompt("Cockpit token (auth.tokens in factory.yaml):"); if (t) { sessionStorage.setItem("tfab_token", t); return jfetch(url, Object.assign({}, init, { _retry: true })); } }
+  return r;
+}
 async function load() {
-  const s = await (await fetch("/api/state")).json();
+  const s = await (await jfetch("/api/state")).json();
   document.getElementById("audit").textContent = "audit chain: " + (s.audit.ok ? "verified · " + s.audit.count + " events" : "BROKEN at " + s.audit.brokenAt);
-  const fl = await (await fetch("/api/floor")).json();
+  const fl = await (await jfetch("/api/floor")).json();
   document.getElementById("floorline").textContent = "today " + fl.daily.day + ": $" + fl.daily.spentUsd.toFixed(2) + " of $" + fl.daily.limitUsd.toFixed(2)
     + " · " + Object.entries(fl.byStatus).map(([k, v]) => v + " " + k).join(", ") + (fl.andon ? " · ANDON PULLED" : "")
     + (fl.bench.length ? " · bench champion: " + fl.bench[0].arm + " (" + Math.round(fl.bench[0].passRate * 100) + "%)" : "")
@@ -155,6 +232,10 @@ async function load() {
   stopped = s.runs.some(r => r.status === "stopped");
   const a = document.getElementById("andon"); a.classList.toggle("on", stopped); a.textContent = stopped ? "Resume the line" : "Andon · stop the line";
   document.getElementById("gates").innerHTML = s.gates.length ? s.gates.map(g => '<div class="row"><span class="mono">' + esc(g.kind) + ' · risk ' + esc(g.risk ?? "—") + '</span><span class="grow">' + esc(g.title) + (g.reasons?.length ? '<br><span class="muted">' + esc(g.reasons.join(" · ")) + '</span>' : '') + '</span><button class="primary" onclick="act(\\'' + g.id + '\\',\\'approve\\')">Approve</button><button onclick="act(\\'' + g.id + '\\',\\'reject\\')">Reject</button></div>').join("") : '<div class="empty">Nothing is waiting on you.</div>';
+  const gr = fl.growth;
+  document.getElementById("growth").innerHTML = gr ? (gr.drafts.map(d => '<div class="row"><span class="mono">kit ' + esc(d.run) + '</span><span class="grow">' + esc(d.kit.changelog) + '<br><span class="muted">' + esc(d.kit.launchPost.split("\\n")[0]) + '</span></span><span class="muted">' + esc(d.status) + '</span></div>').join("")
+    + gr.outbound.map(o => '<div class="row"><span class="mono" style="' + (o.status === "sent" ? "" : "color:var(--signal)") + '">' + esc(o.status) + '</span><span class="grow">' + esc(o.channel) + " · " + esc(o.title) + '</span><span class="muted">' + esc(o.gate ?? "") + '</span></div>').join("")
+    || '<div class="empty">No drafts yet — one appears per merged run.</div>') : '<div class="empty">Growth Line off (no growth: section / G4_external in factory.yaml).</div>';
   document.getElementById("runs").innerHTML = s.runs.length ? s.runs.map(r => '<div class="row"><span class="mono">' + esc(r.id) + '</span><span class="grow">' + esc(r.goal) + (r.error ? '<br><span class="s-failed">' + esc(r.error) + '</span>' : '') + (r.line ? '<br><span class="muted">' + esc(r.line) + '</span>' : '') + (r.warnings.length ? '<br><span class="muted">' + esc(r.warnings.join(" · ")) + '</span>' : '') + '</span><span class="status s-' + r.status + '">' + esc(r.status) + (r.step ? " · " + esc(r.step) : "") + '</span><span class="mono muted">$' + r.costUsd.toFixed(2) + ' / $' + r.budgetUsd.toFixed(2) + (r.attempts ? ' · ' + r.attempts + ' attempt' + (r.attempts > 1 ? 's' : '') : '') + ' · ' + esc(r.driver) + '</span></div>').join("") : '<div class="empty">No runs yet. Start one with: tfab task "goal" --repo . --test "bun test tests" --tests tests</div>';
   document.getElementById("daily").textContent = "today " + s.daily.day + ": $" + s.daily.spentUsd.toFixed(2) + " of $" + s.daily.limitUsd.toFixed(2);
   document.getElementById("quota").innerHTML = s.quota.map(q => '<div class="row mono"><span>' + esc(q.pool) + '</span><span class="grow"><span style="display:inline-block;width:160px;height:8px;border:1px solid currentColor;vertical-align:middle"><span style="display:block;height:100%;background:' + (q.limitedUntil ? 'var(--signal)' : 'currentColor') + ';width:' + (q.limitedUntil ? 100 : q.remaining === undefined ? 0 : Math.round((1 - q.remaining) * 100)) + '%"></span></span> ' + (q.limitedUntil ? 'limited until ' + esc(new Date(q.limitedUntil).toLocaleTimeString()) : q.remaining === undefined ? q.used.runs + ' run(s) this window, limit not learned yet' : Math.round(q.remaining * 100) + '% left') + '</span><span class="muted">' + (q.resetsAt ? 'resets ' + esc(new Date(q.resetsAt).toLocaleTimeString()) : '') + '</span></div>').join("");
@@ -190,9 +271,9 @@ function sankey(fl) {
   }
   return svg + '</svg>';
 }
-async function mem(id, action) { await fetch("/api/memory/" + id + "/" + action, { method: "POST", headers: { "X-Taktfab": "1" } }); load(); }
-async function act(id, action) { await fetch("/api/gates/" + id + "/" + action, { method: "POST", headers: { "X-Taktfab": "1" } }); setTimeout(load, 300); }
-async function andon() { await fetch("/api/andon", { method: "POST", headers: { "X-Taktfab": "1", "content-type": "application/json" }, body: JSON.stringify({ release: stopped }) }); load(); }
-new EventSource("/api/events").onmessage = () => load();
+async function mem(id, action) { await jfetch("/api/memory/" + id + "/" + action, { method: "POST", headers: { "X-Taktfab": "1" } }); load(); }
+async function act(id, action) { await jfetch("/api/gates/" + id + "/" + action, { method: "POST", headers: { "X-Taktfab": "1" } }); setTimeout(load, 300); }
+async function andon() { await jfetch("/api/andon", { method: "POST", headers: { "X-Taktfab": "1", "content-type": "application/json" }, body: JSON.stringify({ release: stopped }) }); load(); }
+new EventSource("/api/events" + (tok() ? "?token=" + encodeURIComponent(tok()) : "")).onmessage = () => load();
 load();
 </script></body></html>`;

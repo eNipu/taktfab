@@ -7,7 +7,11 @@ import type { ArmBench } from "./bench";
 import { type Config, DRIVERS, type Driver, loadConfig } from "./config";
 import { fitnessRows, observeOutcomes, summarize } from "./fitness";
 import { Foreman, type RunState } from "./foreman";
+import { GrowthLine } from "./growth";
 import { makeHarness } from "./harness";
+import { Notifier } from "./notify";
+import { postizSend } from "./postiz";
+import { twentyCrm } from "./twenty";
 import { Ledger } from "./ledger";
 import { lintConfig } from "./lint";
 import { sh } from "./proc";
@@ -15,6 +19,7 @@ import { Commentator, findLocalModel, statusLine } from "./commentator";
 import { type Memory, projectKey, type Scope } from "./memory";
 import { dataFlow } from "./flow";
 import { admit } from "./mcp-gateway";
+import { openQueue } from "./queue";
 import { quotaStatus } from "./quota";
 import { makeScanner, SCANNERS } from "./security";
 import { serve } from "./server";
@@ -26,8 +31,11 @@ Usage:
   tfab doctor                       check sandboxes, harnesses and local models
   tfab lint                         Poka-yoke lint of factory.yaml
   tfab task "<goal>" --test "<cmd>" --tests <dir> [--repo .] [--scope a,b]
-            [--tester codex] [--builder claude-code] [--env dev|staging|prod]
+            [--tester codex] [--builder claude-code] [--env dev|staging|prod] [--enqueue]
                                     plan → seal tests → build → verify → gate → merge
+                                    --enqueue: publish the run to the queue for a worker (swarm mode)
+  tfab worker [--subject taktfab.runs]
+                                    swarm mode: pull runs from the queue (queue.driver: nats://…) and run them
   tfab status [run]                 runs and open gates
   tfab approve <gate> | reject <gate> [reason]
   tfab andon [run] | resume [run]   stop / resume one run or the whole line
@@ -37,6 +45,8 @@ Usage:
   tfab quota                        subscription windows: used, learned limit, resets
   tfab flow [--days 30] [--json]    where your data went: sources → agents → destinations
   tfab mcp scan                     admission scan of mcp.servers: tool poisoning, pins
+  tfab mcp serve                    MCP server on stdio — Superplane (or any MCP client) drives
+                                    tasks, gates (incl. G4 approve/reject), growth, audit (M3)
   tfab memory [list|search <q>]     what the factory remembers
   tfab memory add "<text>" [--scope project|agent|org] [--role builder] [--repo .]
   tfab memory pending | accept <id> | reject <id>     memory PRs
@@ -57,9 +67,16 @@ Usage:
                                     act at G2 and notify (patchpilot.acted), undo with git revert
   tfab graph [--repo .] [--no-traces]
                                     build the Cognee project graph (repo docs + run traces)
+  tfab growth [list] [--json]       Growth Line (M3): launch-kit drafts + the outbound queue
+  tfab growth publish <run> [--channel social]
+                                    request to publish a draft's post — opens a G4 gate;
+                                    nothing sends until a human approves it
+  tfab landing [--repo .] [--base URL] [--json]
+                                    9.3: generate the static landing page (SEO meta, JSON-LD,
+                                    sitemap) from docs + launch kits; A/B headline via PostHog
   tfab router serve [--port 7171]   the token router as an OpenAI-compatible proxy on loopback
 
-Global flags: --config <factory.yaml> --driver local|docker|apple-container|smolvm`;
+Global flags: --config <factory.yaml> --driver local|docker|apple-container|smolvm|kata`;
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -84,9 +101,14 @@ const C = {
 async function open(flags: Record<string, string | true>, withCommentator = false) {
   const cfg = loadConfig(typeof flags.config === "string" ? flags.config : "factory.yaml");
   if (typeof flags.driver === "string") cfg.driver = flags.driver as Driver;
-  const ledger = new Ledger(cfg.ledgerPath);
+  const ledger = await Ledger.open(cfg.storeUrl);
   const commentator = new Commentator(withCommentator ? (await findLocalModel(cfg)).model : undefined);
-  return { cfg, ledger, commentator, foreman: new Foreman(ledger, cfg, { commentator }) };
+  const foreman = new Foreman(ledger, cfg, { commentator });
+  const growth = cfg.growth.enabled
+    ? new GrowthLine(ledger, cfg, { send: cfg.growth.postizUrl ? postizSend(cfg) : undefined, crm: cfg.growth.twentyUrl ? twentyCrm(cfg) : undefined })
+    : null;
+  const notify = cfg.notify.ntfy ? new Notifier(ledger, cfg) : null;
+  return { cfg, ledger, commentator, foreman, growth, notify };
 }
 
 const memLine = (m: Memory) => `${C.bold(m.id)} ${C.dim(`${m.scope}${m.role ? `:${m.role}` : ""}${m.project ? `:${m.project}` : ""} · ${m.trust} · ${m.provenance.by}${m.provenance.run ? ` · ${m.provenance.run}` : ""}`)}\n  ${m.text.replace(/\s+/g, " ")}`;
@@ -137,6 +159,21 @@ function narrate(ledger: Ledger, run: () => string | undefined) {
       "run.replayed": `  replayed from ${d.from}`,
       "run.forked": `  forked from ${d.from} (copied: ${(d.copied ?? []).join(", ")})`,
       "run.taken_over": C.sig(`  taken over by ${d.by} — the bay is kept for you`),
+      "feature.shipped": `  ★ shipped: ${d.goal} (${String(d.commit ?? "").slice(0, 10)})`,
+      "growth.drafted": C.bold(`  ★ launch kit drafted (changelog + docs + post) — tfab growth`),
+      "outbound.requested": C.sig(`  ⏸ outbound to ${d.channel}: ${d.title} — waiting at G4`),
+      "outbound.sent": `  ✓ published to ${d.channel} (approved by ${d.by})`,
+      "outbound.rejected": C.sig(`  ✗ outbound rejected: ${d.reason ?? ""}`),
+      "outbound.failed": C.sig(`  ✗ outbound to ${d.channel} failed: ${d.error}`),
+      "outbound.ratelimited": C.sig(`  ⏸ rate limit: ${d.lastHour}/${d.perHour} this hour, ${d.lastDay}/${d.perDay} today — ${d.title ?? d.channel} not queued`),
+      "outbound.offbrand": C.sig(`  ✗ off-brand refused (never queued): ${(d.violations ?? []).join("; ")}`),
+      "crm.linked": `  CRM task created for feedback from ${d.feedback?.user ?? "a user"}${d.feedback?.issue ? ` (${d.feedback.issue})` : ""}`,
+      "crm.skipped": C.dim(`  feedback not linked to CRM: ${d.reason}`),
+      "crm.failed": C.sig(`  ✗ CRM link failed: ${d.error}`),
+      "growth.followup": C.sig(`  ✉ follow-up drafted for ${d.to} (${d.issue}) — waiting at G4`),
+      "growth.eval": `${d.pass ? "✓" : C.sig("✗")} brand-voice eval ${d.target}: score ${Number(d.score).toFixed(2)}${d.notes?.length ? C.dim(` (${d.notes.join("; ")})`) : ""} — shown at the gate`,
+      "notify.sent": C.dim(`  📱 pushed gate ${d.gate} to ${d.channel}`),
+      "notify.failed": C.sig(`  ✗ push failed: ${d.error ?? d.status}`),
       "memory.recalled": C.dim(`  memory: ${d.ids?.length} for the ${d.role} (${d.tokens} tokens)`),
       "memory.written": d.duplicateOf ? C.dim(`  memory: already known (${d.duplicateOf})`) : `  memory: ${d.pending ? `memory PR ${d.id} (${d.why}) · tfab memory accept ${d.id}` : `remembered ${d.id}`} ${C.dim(`(${d.scope}, ${d.trust})`)}`,
     };
@@ -206,7 +243,7 @@ async function main() {
     return;
   }
 
-  const { cfg, ledger, foreman, commentator } = await open(flags, ["task", "approve", "reject", "resume", "up", "status", "kaizen", "replay", "fork", "patch"].includes(cmd));
+  const { cfg, ledger, foreman, commentator, growth } = await open(flags, ["task", "approve", "reject", "resume", "up", "status", "kaizen", "replay", "fork", "patch"].includes(cmd));
 
   if (cmd === "memory") {
     const cortex = foreman.cortex;
@@ -270,11 +307,32 @@ async function main() {
       builder: typeof flags.builder === "string" ? flags.builder : undefined,
     });
     console.log(C.bold(`run ${id}`) + C.dim(` · driver ${cfg.driver} · ledger ${cfg.ledgerPath}`));
+    if (flags.enqueue) {
+      const q = await openQueue(cfg);
+      await q.publish("taktfab.runs", { run: id });
+      await q.close();
+      console.log(C.sig(`⇢ enqueued on ${cfg.queue.driver}${cfg.queue.url ? " " + cfg.queue.url : ""} · a tfab worker will pick it up`));
+      return;
+    }
     const s = await foreman.run(id);
     stop();
     console.log();
     printRun(s);
     if (s.status === "failed") process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === "worker") {
+    const subject = typeof flags.subject === "string" ? flags.subject : "taktfab.runs";
+    const q = await openQueue(cfg);
+    await q.subscribe(subject, "taktfab-workers", (m) => {
+      const id = m.data?.run;
+      if (!id || typeof id !== "string") return;
+      console.log(C.bold(`▶ pulled run ${id}`) + C.dim(` from ${subject}`));
+      foreman.run(id).then((s) => printRun(s)).catch((e) => console.error(C.sig(String(e?.message ?? e))));
+    });
+    console.log(C.bold("worker") + C.dim(` · queue ${cfg.queue.driver}${cfg.queue.url ? " " + cfg.queue.url : ""} · subject ${subject} · group taktfab-workers · pulling…`));
+    await new Promise(() => { /* serve until Ctrl-C */ });
     return;
   }
 
@@ -333,7 +391,13 @@ async function main() {
   }
 
   if (cmd === "mcp") {
-    if (pos[1] !== "scan") { console.error("usage: tfab mcp scan"); process.exit(2); }
+    if (pos[1] === "serve") {
+      // MCP server on stdio (BLUEPRINT §3: Superplane integration — drive Taktfab from any MCP client)
+      const { serveStdio } = await import("./mcp-server");
+      await serveStdio({ foreman, cfg, ledger, growth }, Bun.stdin.stream(), (s) => { Bun.write(Bun.stdout, s); });
+      return;
+    }
+    if (pos[1] !== "scan") { console.error("usage: tfab mcp scan | tfab mcp serve"); process.exit(2); }
     if (!cfg.mcpServers.length) return console.log("No MCP servers configured (mcp.servers).");
     for (const u of cfg.mcpServers) {
       const r = await admit([u], cfg.baseDir);
@@ -497,11 +561,56 @@ async function main() {
     return;
   }
 
+  if (cmd === "growth") {
+    if (!growth) { console.error("the Growth Line is off (add a growth: section or gates.G4_external to factory.yaml)"); process.exit(1); }
+    const sub = pos[1] ?? "list";
+    if (sub === "publish") {
+      const run = pos[2];
+      if (!run) { console.error("usage: tfab growth publish <run> [--channel social]  — opens a G4 gate; nothing sends without approval"); process.exit(2); }
+      const channel = typeof flags.channel === "string" ? flags.channel : cfg.growth.channels[0] ?? "social";
+      const gate = growth.publishDraft(run, channel);
+      await growth.settled();
+      console.log(C.sig(`⏸ G4 ${gate}: publish the launch post for ${run} to ${channel}`));
+      console.log(C.dim(`  approve with: tfab approve ${gate}`));
+      return;
+    }
+    const drafts = growth.drafts();
+    const out = growth.outbound();
+    if (flags.json) return console.log(JSON.stringify({ drafts, outbound: out }, null, 2));
+    if (!drafts.length && !out.length) return console.log("No launch-kit drafts yet — they appear when a run merges (feature.shipped).");
+    console.log(C.bold("Launch-kit drafts"));
+    for (const d of drafts) {
+      console.log(`${C.bold(d.run)} ${C.dim(d.at.slice(0, 19).replace("T", " "))} ${C.dim(d.status)}`);
+      console.log(`  changelog: ${d.kit.changelog}`);
+      console.log(C.dim(`  post: ${d.kit.launchPost.split("\n")[0]}`));
+      console.log(C.dim(`  publish: tfab growth publish ${d.run}`));
+    }
+    if (out.length) {
+      console.log(C.bold("Outbound"));
+      for (const o of out) console.log(`  ${o.status === "sent" ? "✓" : o.status === "rejected" ? C.sig("✗") : C.sig("⏸")} ${o.channel.padEnd(8)} ${o.title} ${C.dim(`(${o.status}${o.gate ? ` · gate ${o.gate}` : ""})`)}`);
+    }
+    return;
+  }
+
+  if (cmd === "landing") {
+    const { generateLanding } = await import("./landing");
+    const r = await generateLanding(cfg, ledger, {
+      repo: typeof flags.repo === "string" ? flags.repo : ".",
+      baseUrl: typeof flags.base === "string" ? flags.base : undefined,
+    });
+    if (flags.json) return console.log(JSON.stringify({ dir: r.dir, variant: r.variant, files: Object.keys(r.files) }, null, 2));
+    console.log(C.bold(`landing page → ${r.dir}`) + C.dim(` · variant ${r.variant} (PostHog flag landing-headline)`));
+    for (const f of Object.keys(r.files)) console.log(`  ${f}`);
+    console.log(C.dim("  deploy this dir from the Ops role (staging/canary, G3); content comes from README/docs + launch-kit drafts"));
+    return;
+  }
+
   if (cmd === "up") {
     const port = Number(typeof flags.port === "string" ? flags.port : 7070);
     for (const f of lintConfig(cfg)) console.log(`${f.level === "error" ? C.sig("error") : C.dim("warn ")} ${f.id} ${C.dim(f.message)}`);
-    const srv = serve(foreman, cfg, port, commentator);
+    const srv = serve(foreman, cfg, port, commentator, growth);
     console.log(`${C.bold("taktfab cockpit")} → http://${srv.hostname}:${srv.port}  ${C.dim(`(driver ${cfg.driver} · ledger ${cfg.ledgerPath})`)}`);
+    if (cfg.auth.tokens.length) console.log(C.dim(`auth: ${cfg.auth.tokens.map((t) => `${t.name}:${t.role}`).join(", ")} — open with #token=<token> in the URL (roles: viewer < approver < admin)`));
     return;
   }
 

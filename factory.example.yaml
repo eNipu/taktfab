@@ -10,12 +10,13 @@ factory:
   timezone: Europe/Berlin
 
 state:
-  store: sqlite://./.taktfab/ledger.db     # team: postgres://...
+  store: sqlite://./.taktfab/ledger.db     # swarm (M3): postgres://user:pass@host:5432/db — shared ledger, no dependency (wire client in src/pg.ts)
 queue:
-  driver: inproc                            # swarm: nats://nats:4222
+  driver: inproc                            # swarm: nats://nats:4222 — then run `tfab worker` on each host and `tfab task --enqueue`
 
 runtime:
-  driver: apple-container                   # or smolvm (a microVM per bay), docker, local
+  driver: apple-container                   # or smolvm (a microVM per bay), kata (Firecracker microVM per bay, no network), docker, local
+  # kata: runtime.image must be a rootfs DIRECTORY (docker export <img> | tar -x -C ./rootfs), not an image name
   defaults:
     cpu: 2
     memory: 2Gi
@@ -151,6 +152,8 @@ memory:
   untrusted_writes: review                  # model-written memories become memory PRs (tfab memory pending)
 
 # ---------- MCP gateway ----------
+# `tfab mcp serve` exposes Taktfab itself as an MCP server on stdio (M3: Superplane
+# integration — Superplane's canvas drives tasks, gates incl. G4, growth, audit).
 mcp:
   servers: {}                               # agents in a bay see only these, through Taktfab's gateway. For example:
   # postgres:
@@ -174,6 +177,60 @@ gates:                                      # Jidoka: stop the line, call a huma
   G4_external: { approve: human, always: true }
   G_sec:       { when: "severity >= high", approve: human }
   channels: [web, mobile_push, slack, telegram]
+
+# ---------- Cockpit auth (M3 "Scales": RBAC; OIDC/SSO arrives with team/swarm mode) ----------
+auth:
+  tokens:                                  # empty = open on 127.0.0.1 (dev default); set tokens and every API route needs Bearer auth
+    phone: { token: env:TFAB_TOKEN_PHONE, role: approver }   # approve gates from your phone: open the cockpit with #token=…
+    ci:    { token: env:TFAB_TOKEN_CI,    role: viewer }     # read-only dashboards
+    # roles: viewer (read) < approver (gates, andon, memory) < admin
+  # session_secret: env:TFAB_SESSION_SECRET   # HMAC key for the SSO session cookie; random per boot if unset
+  oidc:                                    # M3: SSO — /login redirects here, /callback maps claims to roles (Keycloak/Zitadel/…)
+    issuer: https://sso.example.com/realms/taktfab
+    client_id: taktfab
+    # client_secret: env:TFAB_OIDC_SECRET  # public client + PKCE works without it
+    redirect_uri: http://127.0.0.1:7070/callback
+    role_claim: groups
+    role_map: { taktfab-admin: admin, taktfab-approver: approver }   # unmatched → viewer
+
+# ---------- Growth Line (M3) ----------
+# The "Growth Line" plugin (D9): feature.shipped → launch-kit draft; outbound
+# sends wait at G4. Enabled automatically when gates.G4_external is declared.
+growth:
+  enabled: true
+  channels: [social, email]
+  postiz:                                  # scheduling backend; Taktfab only ever creates drafts here (type: "draft"), publishing is the G4 gate + a human in the Postiz UI
+    url: http://127.0.0.1:3000
+    # api_key: env:POSTIZ_API_KEY
+    integrations: { social: "your-integration-id" }   # channel → Postiz integration id (Settings → Developers)
+  rate_limits: { per_hour: 5, per_day: 20 }          # 9.5: publish requests per rolling window; over the limit, nothing is even queued at G4
+  brand_voice:                                       # 9.5: hard floor before G4 — off-brand/spammy text is refused, never queued
+    banned: ["guaranteed", "!!!", "crypto", "100% free"]   # regex or plain term, case-insensitive
+    min_chars: 10
+    max_chars: 4000
+  landing:                               # 9.3: `tfab landing` renders the static site from README/docs + launch-kit drafts
+    out: site
+    # base_url: https://yourproduct.com
+  posthog:                               # 9.3: A/B flags for the landing page (decide/v3); without it, a stable hash picks the variant
+    host: https://us.i.posthog.com
+    key: env:POSTHOG_PROJECT_KEY
+  eval:                                  # 9.5: rubric eval of drafts/outbound copy, recorded as growth.eval for the human at G4
+    min_score: 0.7
+    # endpoint: http://127.0.0.1:11434     # local OpenAI-compatible (Ollama/vLLM/LiteLLM); without it, a heuristic scores
+    # model: qwen3-coder
+  twenty:                                  # 9.4: feedback → CRM task; shipped issue → follow-up drafts to the requesters (still G4-gated)
+    url: https://api.twenty.com/rest      # self-hosted: https://{your-domain}/rest
+    # api_key: env:TWENTY_API_KEY
+
+# ---------- Notifications (mobile approvals) ----------
+# Every gate.opened (G2, G4, budgets, security) pushes to the ntfy topic; the
+# Click URL opens the cockpit, where approve/reject is one tap on a phone.
+notify:
+  ntfy:
+    url: https://ntfy.sh
+    topic: taktfab-approvals-CHANGEME
+    # token: env:NTFY_TOKEN                # required for protected topics
+    click: http://127.0.0.1:7070          # cockpit URL; use Tailscale/serveo to reach it from a phone
 
 # ---------- Patch Pilot ----------
 patch_pilot:

@@ -8,8 +8,8 @@ import type { PoolConfig } from "./quota";
 import type { Objective, Strategy } from "./router";
 import { SCANNERS, type Severity, SEVERITIES } from "./security";
 
-export type Driver = "local" | "docker" | "apple-container" | "smolvm";
-export const DRIVERS: Driver[] = ["local", "docker", "apple-container", "smolvm"];
+export type Driver = "local" | "docker" | "apple-container" | "smolvm" | "kata";
+export const DRIVERS: Driver[] = ["local", "docker", "apple-container", "smolvm", "kata"];
 
 export interface RoleConfig {
   /** A harness spec, or "ledger" to let the router pick from `candidates`. */
@@ -41,6 +41,8 @@ export interface Config {
   commercial: boolean;
   baseDir: string;
   stateDir: string;
+  /** Raw state.store: sqlite://… (default) or postgres://… for the swarm ledger. */
+  storeUrl: string;
   ledgerPath: string;
   driver: Driver;
   image: string;
@@ -67,6 +69,38 @@ export interface Config {
   g1: "human" | "auto";
   /** Merge without asking when the risk score is below this. 0 = always ask. */
   g2AutoBelow: number;
+  /** Growth Line (W9, M3): launch-kit drafts on feature.shipped; every outbound send waits at G4. */
+  growth: {
+    enabled: boolean; channels: string[]; postizUrl?: string; postizApiKey?: string; postizIntegrations: Record<string, string>;
+    /** Outbound rate limits (9.5): max publish requests per rolling window, counting requests not just sends. */
+    rateLimits: { perHour: number; perDay: number };
+    /** Brand voice (9.5): deterministic pre-G4 check — off-brand/spammy output is never even queued. */
+    brandVoice: { banned: string[]; maxChars: number; minChars: number };
+    /** 9.3: landing page generated from docs + launch kits; PostHog for the A/B flag. */
+    landing: { outDir: string; baseUrl?: string };
+    posthog?: { host: string; key: string };
+    /** 9.5 eval layer: model rubric eval of drafts/outbound (endpoint = local OpenAI-compatible). */
+    eval: { minScore: number; endpoint?: string; model?: string };
+    /** Twenty CRM (9.4): feedback → CRM task; shipped issue → follow-up drafts (still G4-gated). */
+    twentyUrl?: string; twentyApiKey?: string;
+  };
+  /** Approval push (gates.channels: mobile_push): ntfy topic gates are announced on. */
+  notify: { ntfy?: { url: string; topic: string; token?: string; click?: string } };
+  /** Cockpit auth (M3 "Scales"): bearer tokens with roles. Empty = open on loopback (the M0 default).
+   *  OIDC/SSO on swarm builds on these roles. */
+  auth: {
+    tokens: Array<{ name: string; token: string; role: "viewer" | "approver" | "admin" }>;
+    /** OIDC/SSO (M3): authorization-code + PKCE against the issuer; claims map to roles. */
+    oidc?: {
+      issuer: string; clientId: string; clientSecret?: string;
+      redirectUri: string; roleClaim: string;
+      roleMap: Record<string, "viewer" | "approver" | "admin">;
+    };
+    /** HMAC key for the cockpit session cookie (env:TFAB_SESSION_SECRET); random per boot if unset. */
+    sessionSecret: string;
+  };
+  /** Work queue (M3 swarm): inproc on one node, NATS for a swarm of `tfab worker`s. */
+  queue: { driver: "inproc" | "nats"; url: string };
   retries: number;
   roles: Record<string, RoleConfig>;
   reactions: Array<{ when: string; where?: string; do: string; locked?: boolean }>;
@@ -110,6 +144,7 @@ export function normalize(raw: any, baseDir: string): Config {
     commercial: !!raw.factory?.commercial,
     baseDir,
     stateDir: dirname(ledgerPath),
+    storeUrl: store,
     ledgerPath,
     driver: DRIVERS.includes(driver) ? driver : "local",
     image: raw.runtime?.image ?? "oven/bun:1",
@@ -148,6 +183,10 @@ export function normalize(raw: any, baseDir: string): Config {
     }])),
     g1: raw.gates?.G1_design?.approve === "auto" ? "auto" : "human",
     g2AutoBelow,
+    growth: growthConfig(raw),
+    notify: notifyConfig(raw),
+    auth: authConfig(raw),
+    queue: queueConfig(raw),
     retries: Number(raw.verify?.retries ?? 2),
     roles,
     reactions: Array.isArray(raw.reactions) ? raw.reactions : [],
@@ -161,6 +200,77 @@ export function loadConfig(path = "factory.yaml"): Config {
   if (!existsSync(full)) return normalize({}, baseDir);
   const raw = Bun.YAML.parse(readFileSync(full, "utf8"));
   return normalize(raw, baseDir);
+}
+
+/** growth: the Growth Line plugin (D9). On when the section exists or G4_external is declared. */
+function growthConfig(raw: any): Config["growth"] {
+  const g = raw.growth ?? {};
+  const secret = (v: unknown) => (typeof v === "string" && v.startsWith("env:") ? process.env[v.slice(4)] : v === undefined ? undefined : String(v));
+  return {
+    enabled: g.enabled ?? !!raw.gates?.G4_external,
+    channels: Array.isArray(g.channels) ? g.channels.map(String) : ["social", "email"],
+    postizUrl: g.postiz?.url ? String(g.postiz.url) : undefined,
+    postizApiKey: secret(g.postiz?.api_key),
+    postizIntegrations: Object.fromEntries(Object.entries<any>(g.postiz?.integrations ?? {}).map(([k, v]) => [k, String(v)])),
+    rateLimits: { perHour: Number(g.rate_limits?.per_hour ?? 5), perDay: Number(g.rate_limits?.per_day ?? 20) },
+    brandVoice: {
+      banned: Array.isArray(g.brand_voice?.banned) ? g.brand_voice.banned.map(String) : [],
+      maxChars: Number(g.brand_voice?.max_chars ?? 4000),
+      minChars: Number(g.brand_voice?.min_chars ?? 10),
+    },
+    landing: { outDir: String(g.landing?.out ?? "site"), baseUrl: g.landing?.base_url ? String(g.landing.base_url) : undefined },
+    posthog: g.posthog?.host && g.posthog?.key ? { host: String(g.posthog.host), key: secret(g.posthog.key) } : undefined,
+    eval: {
+      minScore: Number(g.eval?.min_score ?? 0.7),
+      endpoint: g.eval?.endpoint ? String(g.eval.endpoint) : undefined,
+      model: g.eval?.model ? String(g.eval.model) : undefined,
+    },
+    twentyUrl: g.twenty?.url ? String(g.twenty.url) : undefined,
+    twentyApiKey: secret(g.twenty?.api_key),
+  };
+}
+
+/** queue.driver: "inproc" (default) or "nats://host:4222" — the swarm work queue. */
+function queueConfig(raw: any): Config["queue"] {
+  const d = String(raw.queue?.driver ?? "inproc");
+  if (d === "inproc") return { driver: "inproc", url: "" };
+  return { driver: "nats", url: d.includes("://") ? d : `nats://${d}` };
+}
+
+/** auth.tokens: { name: { token: env:…, role: viewer|approver|admin } } — bearer tokens for the cockpit API. */
+function authConfig(raw: any): Config["auth"] {
+  const secret = (v: unknown) => (typeof v === "string" && v.startsWith("env:") ? process.env[v.slice(4)] : v === undefined ? "" : String(v));
+  const roles = ["viewer", "approver", "admin"];
+  const tokens = Object.entries<any>(raw.auth?.tokens ?? {})
+    .map(([name, t]) => ({ name, token: secret(t?.token), role: (roles.includes(t?.role) ? t.role : "viewer") as "viewer" | "approver" | "admin" }))
+    .filter((t) => t.token);
+  const o = raw.auth?.oidc;
+  const oidc = o?.issuer && o?.client_id
+    ? {
+        issuer: String(o.issuer).replace(/\/$/, ""),
+        clientId: String(o.client_id),
+        clientSecret: secret(o.client_secret) || undefined,
+        redirectUri: String(o.redirect_uri ?? "http://127.0.0.1:7070/callback"),
+        roleClaim: String(o.role_claim ?? "groups"),
+        roleMap: Object.fromEntries(Object.entries<any>(o.role_map ?? {}).filter(([_, r]) => roles.includes(r)).map(([k, r]) => [k, r])) as Record<string, "viewer" | "approver" | "admin">,
+      }
+    : undefined;
+  return { tokens, oidc, sessionSecret: secret(raw.auth?.session_secret) || crypto.randomUUID() };
+}
+
+/** notify.ntfy: { url, topic, token: env:… (protected topics), click } — the mobile-approval push. */
+function notifyConfig(raw: any): Config["notify"] {
+  const n = raw.notify?.ntfy;
+  if (!n?.topic) return {};
+  const secret = (v: unknown) => (typeof v === "string" && v.startsWith("env:") ? process.env[v.slice(4)] : v === undefined ? undefined : String(v));
+  return {
+    ntfy: {
+      url: String(n.url ?? "https://ntfy.sh"),
+      topic: String(n.topic),
+      token: secret(n.token),
+      click: n.click ? String(n.click) : undefined,
+    },
+  };
 }
 
 function securityConfig(raw: any): SecurityConfig {

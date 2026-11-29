@@ -45,8 +45,8 @@ export type Status = "running" | "waiting" | "done" | "failed" | "stopped";
 export interface Gate {
   id: string;
   run: string;
-  /** G2 merge · G-$ run budget · G-day daily budget · G-sec security finding */
-  kind: "G2" | "G-$" | "G-day" | "G-sec";
+  /** G2 merge · G-$ run budget · G-day daily budget · G-sec security finding · G4 outbound publish (Growth Line, M3) */
+  kind: "G2" | "G-$" | "G-day" | "G-sec" | "G4";
   status: "open" | "approved" | "rejected";
   title: string;
   risk?: number;
@@ -167,6 +167,9 @@ export class Foreman {
       const d = this.daily();
       if (d.spentUsd >= d.limitUsd) this.ledger.append("*", "budget.day_raised", { day: d.day, amountUsd: this.cfg.perDayUsd, by });
     }
+    // G4 is not part of the run's state machine: the Growth Line delivers on the
+    // gate.approved event, and re-running a finished run would double-capture memory.
+    if (g.kind === "G4") return this.state(g.run);
     return this.run(g.run);
   }
 
@@ -174,6 +177,9 @@ export class Foreman {
     const g = this.findGate(gateId);
     if (g.status !== "open") throw new Error(`gate ${gateId} is already ${g.status}`);
     this.ledger.append(g.run, "gate.rejected", { gate: gateId, by, reason });
+    // A rejected G4 just kills the outbound request (outbound.rejected, by the Growth
+    // Line); it must not fail the run that drafted it.
+    if (g.kind === "G4") return this.state(g.run);
     const step = g.kind === "G2" ? "gate" : g.kind === "G-sec" ? "scan" : "build";
     this.ledger.append(g.run, "run.failed", { step, error: `rejected at ${g.kind}${reason ? `: ${reason}` : ""}` });
     const s = this.state(g.run);
@@ -774,7 +780,7 @@ export class Foreman {
   }
 
   private openGate(run: string, kind: Gate["kind"], title: string, risk?: number, reasons?: string[]): string {
-    const gate = shortId({ G2: "g2", "G-day": "gd", "G-sec": "gs", "G-$": "gb" }[kind]);
+    const gate = shortId({ G2: "g2", "G-day": "gd", "G-sec": "gs", "G-$": "gb", G4: "g4" }[kind]);
     this.ledger.append(run, "gate.opened", { gate, kind, title, risk, reasons });
     return gate;
   }
@@ -811,7 +817,7 @@ export class Foreman {
     const rules = toolRules(this.cfg.raw);
     const policy = rules.length ? (q: { kind?: string; title?: string; paths: string[] }) => decide(rules, { role, ...q })?.decision : undefined;
     const wrap = inBay
-      ? agentWrap({ cli: this.cfg.driver === "docker" ? "docker" : this.cfg.driver === "smolvm" ? "smolvm" : "container", ...this.cfg.agents }, workdir, [`${taktfab}:${taktfab}:ro`, `${dirname(log)}:${dirname(log)}`])
+      ? agentWrap({ cli: this.cfg.driver === "docker" ? "docker" : this.cfg.driver === "smolvm" ? "smolvm" : this.cfg.driver === "kata" ? "kata" : "container", ...this.cfg.agents }, workdir, [`${taktfab}:${taktfab}:ro`, `${dirname(log)}:${dirname(log)}`])
       : undefined;
     if (inBay && attempt === 1) this.ledger.append(s.id, "agent.container", { role, harness: h.id, image: this.cfg.agents.image, network: this.cfg.agents.network });
     const r0 = await h.run({ role, prompt, workdir, timeoutMs: this.cfg.timeoutSec * 1000, context, policy, wrap });

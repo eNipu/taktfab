@@ -60,7 +60,10 @@ export function lintConfig(cfg: Config): Finding[] {
     }
   }
   if (cfg.agents.inBay && cfg.driver === "local") {
-    out.push({ id: "PY016", level: "warn", message: "runtime.agents.in_bay needs the smolvm, docker or apple-container driver; with the local driver, agents still run on this machine." });
+    out.push({ id: "PY016", level: "warn", message: "runtime.agents.in_bay needs the smolvm, kata, docker or apple-container driver; with the local driver, agents still run on this machine." });
+  }
+  if (cfg.driver === "kata" && cfg.network !== "none") {
+    out.push({ id: "PY016", level: "warn", message: `runtime.defaults.network is "${cfg.network}" but kata bays run without CNI: egress is fail-closed "none" regardless.` });
   }
   if (cfg.agents.inBay && cfg.driver === "smolvm") {
     for (const m of cfg.agents.mounts) {
@@ -73,7 +76,10 @@ export function lintConfig(cfg: Config): Finding[] {
       out.push({ id: "PY016", level: "warn", message: "runtime.agents.allow_hosts is empty: agents in smolvm machines can reach any host. List their vendors' API hosts to close the rest." });
     }
   }
-  if (cfg.agents.allowHosts.length && cfg.driver !== "smolvm") {
+  if (cfg.agents.allowHosts.length && cfg.driver === "kata") {
+    out.push({ id: "PY016", level: "warn", message: "runtime.agents.allow_hosts is ignored by the kata driver: its microVMs have no network at all (fail-closed)." });
+  }
+  if (cfg.agents.allowHosts.length && cfg.driver !== "smolvm" && cfg.driver !== "kata") {
     out.push({ id: "PY016", level: "warn", message: `runtime.agents.allow_hosts is enforced by the smolvm driver only; with ${cfg.driver}, agents can reach any host.` });
   }
   if (cfg.memory.enabled && cfg.memory.untrustedWrites === "allow") {
@@ -83,7 +89,7 @@ export function lintConfig(cfg: Config): Finding[] {
     out.push({ id: "PY020", level: "warn", message: "security.scanners is empty: changes merge without a security scan." });
   }
   if (cfg.driver === "local") {
-    out.push({ id: "PY016", level: "warn", message: 'runtime.driver is "local": agents edit a local clone on this machine with no sandbox. Use smolvm, docker or apple-container for real work.' });
+    out.push({ id: "PY016", level: "warn", message: 'runtime.driver is "local": agents edit a local clone on this machine with no sandbox. Use smolvm, kata, docker or apple-container for real work.' });
   }
   if (cfg.g2AutoBelow > 50) {
     out.push({ id: "PY014", level: "warn", message: `G2 auto-merges below risk ${cfg.g2AutoBelow}; above 50 includes production and sensitive-path changes.` });

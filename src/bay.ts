@@ -9,13 +9,16 @@
 //   apple-container  clone mounted into an Apple `container` VM
 //   smolvm           clone mounted into a smolvm microVM (libkrun: Hypervisor.framework
 //                    on macOS, KVM on Linux), its own kernel, network off
+//   kata             clone bind-mounted into a Kata Containers / Firecracker microVM
+//                    (kata-runtime, OCI bundle per bay), its own kernel; no CNI, so
+//                    network is fail-closed "none" (M3 "Scales": runs on k8s nodes)
 // Verification commands run inside the bay. M0 limitation: agent CLIs run on
 // the host inside the bay clone and rely on their own sandbox modes; M1 moves
 // harnesses into the bay image.
-import { existsSync, mkdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { Driver } from "./config";
-import { type ExecResult, git, gitOk, sh } from "./proc";
+import { type ExecResult, git, gitOk, sh, shortId } from "./proc";
 
 export interface Bay {
   id: string;
@@ -48,6 +51,12 @@ export async function driverAvailable(driver: Driver): Promise<{ ok: boolean; de
     if (process.platform === "linux" && !existsSync("/dev/kvm")) return { ok: false, detail: "smolvm needs /dev/kvm on Linux" };
     return { ok: true, detail: r.stdout.trim() };
   }
+  if (driver === "kata") {
+    const r = await sh(["kata-runtime", "--version"], { timeoutMs: 8000 });
+    if (r.code !== 0) return { ok: false, detail: "kata-runtime is not installed (kata-containers + firecracker)" };
+    if (process.platform === "linux" && !existsSync("/dev/kvm")) return { ok: false, detail: "kata (Firecracker) needs /dev/kvm on Linux" };
+    return { ok: true, detail: r.stdout.trim() || "kata-runtime" };
+  }
   if (driver === "docker") {
     const r = await sh(["docker", "info", "--format", "{{.ServerVersion}}"], { timeoutMs: 8000 });
     return r.code === 0 && r.stdout.trim() ? { ok: true, detail: `docker ${r.stdout.trim()}` } : { ok: false, detail: "Docker daemon is not running (start Docker Desktop or OrbStack)" };
@@ -72,9 +81,10 @@ async function prepareClone(o: BayOpts): Promise<{ path: string; branch: string 
 }
 
 export interface AgentContainer {
-  cli: "docker" | "container" | "smolvm";
+  cli: "docker" | "container" | "smolvm" | "kata";
   image: string;
-  /** Agents must reach their vendor: "bridge" by default. The test container stays on --network none. */
+  /** Agents must reach their vendor: "bridge" by default. The test container stays on --network none.
+   *  kata ignores this: its microVMs get a network namespace but no interfaces (fail-closed, no CNI). */
   network: string;
   /** host:container[:ro] mounts, such as a credentials folder you signed in to. */
   mounts: string[];
@@ -91,6 +101,21 @@ export interface AgentContainer {
 export function agentWrap(c: AgentContainer, workdir: string, extraMounts: string[] = []): (cmd: string[]) => string[] {
   const home = process.env.HOME ?? "";
   const expand = (m: string) => (m.startsWith("~/") ? home + m.slice(1) : m);
+  if (c.cli === "kata") {
+    // One throwaway Firecracker microVM per agent call: a fresh OCI bundle whose
+    // process is the agent command itself. `kata-runtime run` blocks until it
+    // exits, then the VM and bundle are deleted. No CNI → no network at all.
+    return (cmd) => {
+      const id = `tf-a-${shortId("").replace(/[^a-z0-9]/g, "").slice(0, 12)}`;
+      const bundle = `${workdir}.kata-${id}`;
+      // Note: env vars are NOT passed to kata one-shots (they would land in the
+      // bundle's config.json on disk); credentials go in via read-only mounts.
+      writeKataBundle(bundle, kataConfig(c.image, workdir, ["/bin/sh", "-c", cmd.join(" ")],
+        [...c.mounts, ...extraMounts].map((m) => kataMount(expand(m)))));
+      const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+      return ["sh", "-c", `kata-runtime run --bundle ${q(bundle)} ${q(id)}; rc=$?; kata-runtime delete --force ${q(id)} >/dev/null 2>&1; rm -rf ${q(bundle)}; exit $rc`];
+    };
+  }
   if (c.cli === "smolvm") {
     // One throwaway microVM per agent call (`machine run` removes it on exit).
     // Secrets go in by name (--secret-env), never on the command line.
@@ -143,6 +168,17 @@ export function reopenBay(runId: string, bayRun: string, done: { path: string; b
       },
     };
   }
+  if (done.driver === "kata") {
+    return {
+      id: runId, driver: "kata", isolated: true, workdir: done.path, branch: done.branch,
+      exec: (command, timeoutMs) => sh(["kata-runtime", "exec", name, "sh", "-lc", `cd /work && ${command}`], { timeoutMs }),
+      destroy: async () => {
+        await sh(["kata-runtime", "delete", "--force", name], { timeoutMs: 60_000 });
+        rmSync(kataBundleFor(done.path, bayRun), { recursive: true, force: true });
+        removeBay(done.path);
+      },
+    };
+  }
   const cli = done.driver === "docker" ? "docker" : "container";
   return {
     id: runId, driver: done.driver, isolated: true, workdir: done.path, branch: done.branch,
@@ -166,6 +202,7 @@ export async function createBay(o: BayOpts): Promise<Bay> {
   }
   const name = `tf-${o.runId}`.toLowerCase();
   if (o.driver === "smolvm") return smolvmBay(o, name, path, branch);
+  if (o.driver === "kata") return kataBay(o, name, path, branch);
   const cli = o.driver === "docker" ? "docker" : "container";
   const running = (await sh([cli, "inspect", name], { timeoutMs: 8000 })).code === 0;
   if (!running) {
@@ -199,6 +236,80 @@ export function smolvmNet(network: string, allow: string[]): string[] {
 // first: verification runs right after an agent wrote on the host and must see it.
 // Best-effort: an image whose user is not root simply skips the drop.
 const SMOLVM_FRESH = "echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; ";
+
+// ---------- Kata / Firecracker ----------
+
+/** The OCI bundle dir for a bay: stateDir/bays/tf-<run>.bundle (next to the clone). */
+function kataBundleFor(bayPath: string, bayRun: string): string {
+  return join(dirname(bayPath), `tf-${bayRun.toLowerCase()}.bundle`);
+}
+
+/** One "host:guest[:ro]" mount spec as an OCI mount entry. */
+function kataMount(m: string) {
+  const [source, destination, ...rest] = m.split(":");
+  return { destination: destination ?? source, type: "bind", source, options: ["rw", "bind", ...(rest.includes("ro") ? ["ro"] : [])] };
+}
+
+/**
+ * A minimal OCI runtime spec for kata-runtime: the clone bind-mounted at /work
+ * (same path as on the host, so prompts and ACP file paths stay valid), a
+ * network namespace with no interfaces — egress is fail-closed "none" because
+ * we run no CNI. `rootfs` is a directory (extract an image once: docker export).
+ */
+export function kataConfig(rootfs: string, workdir: string, args: string[], extraMounts: any[] = []): any {
+  return {
+    ociVersion: "1.0.2",
+    process: {
+      terminal: false,
+      user: { uid: 0, gid: 0 },
+      args,
+      env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm"],
+      cwd: "/work",
+    },
+    root: { path: rootfs, readonly: false },
+    mounts: [
+      { destination: "/proc", type: "proc", source: "proc" },
+      { destination: "/dev", type: "tmpfs", source: "tmpfs", options: ["nosuid", "strictatime", "mode=755", "size=65536k"] },
+      { destination: "/sys", type: "sysfs", source: "sysfs", options: ["nosuid", "noexec", "nodev", "ro"] },
+      ...extraMounts,
+      { destination: "/work", type: "bind", source: workdir, options: ["rw", "bind"] },
+    ],
+    linux: { namespaces: [{ type: "pid" }, { type: "network" }, { type: "ipc" }, { type: "uts" }, { type: "mount" }] },
+  };
+}
+
+export function writeKataBundle(bundle: string, spec: any): void {
+  if (!existsSync(spec.root.path)) throw new Error(`kata: runtime.image must be a rootfs directory, got "${spec.root.path}" (docker export <img> | tar -x -C <dir>)`);
+  mkdirSync(bundle, { recursive: true });
+  writeFileSync(join(bundle, "config.json"), JSON.stringify(spec, null, 2));
+}
+
+/** A Kata/Firecracker microVM per bay: an OCI bundle with the clone at /work, driven by kata-runtime. */
+async function kataBay(o: BayOpts, name: string, path: string, branch: string): Promise<Bay> {
+  const rt = (...args: string[]) => ["kata-runtime", ...args];
+  const bundle = kataBundleFor(path, o.runId);
+  if (!existsSync(join(bundle, "config.json"))) {
+    writeKataBundle(bundle, kataConfig(o.image ?? "", path, ["/bin/sh", "-c", "sleep infinity"]));
+  }
+  const st = await sh(rt("state", name), { timeoutMs: 15_000 });
+  if (st.code !== 0) { // not created yet
+    const c = await sh(rt("create", "--bundle", bundle, name), { timeoutMs: 60_000 });
+    if (c.code !== 0) throw new Error(`could not create kata bay: ${(c.stderr || c.stdout).trim()}`);
+  }
+  if (st.code !== 0 || !/:\s*"running"/.test(st.stdout)) { // created or stopped: boot it
+    const r = await sh(rt("start", name), { timeoutMs: 300_000 });
+    if (r.code !== 0) throw new Error(`could not start kata bay: ${(r.stderr || r.stdout).trim()}`);
+  }
+  return {
+    id: o.runId, driver: "kata", isolated: true, workdir: path, branch,
+    exec: (command, timeoutMs) => sh(rt("exec", name, "sh", "-lc", `cd /work && ${command}`), { timeoutMs }),
+    destroy: async () => {
+      await sh(rt("delete", "--force", name), { timeoutMs: 60_000 });
+      rmSync(bundle, { recursive: true, force: true });
+      removeBay(path);
+    },
+  };
+}
 
 /** A smolvm microVM with the clone at /work. Network is off unless runtime.defaults.network says otherwise. */
 async function smolvmBay(o: BayOpts, name: string, path: string, branch: string): Promise<Bay> {
