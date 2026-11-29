@@ -3,7 +3,8 @@
 // LLMs only do the work *inside* seal and build. Every transition is an
 // event in the ledger, so a run resumes exactly where it stopped.
 import { agentWrap, createBay, removeBay, reopenBay, type Bay } from "./bay";
-import type { Config } from "./config";
+import type { Config, OpsTargetConfig } from "./config";
+import { deployWithCanary, deployerAvailable, execRunbook, makeDeployer, type Deployer, type Probe, type RateProbe } from "./ops";
 import { armKey, classify, fitnessRows } from "./fitness";
 import { familyOf, type Harness, type HarnessResult, makeHarness } from "./harness";
 import { type Commentator } from "./commentator";
@@ -36,17 +37,21 @@ export interface TaskSpec {
   builder?: string;
   /** Set by Patch Pilot: this run fixes a critical CVE and acts at G2, then notifies (patchpilot.acted). */
   patchPilot?: { vuln: string; package: string; severity: string };
+  /** M4 Ops: an ops action (runbook or "__deploy__") instead of the build pipeline. */
+  ops?: { action: string; target: string; revision?: string };
 }
 
 export const STEPS = ["kit", "bay", "seal", "build", "scan", "gate", "merge"] as const;
 export type Step = (typeof STEPS)[number];
+/** Steps beyond the base pipeline: deploy (after merge, env staging|prod) and ops actions. */
+export type AnyStep = Step | "deploy" | "ops";
 export type Status = "running" | "waiting" | "done" | "failed" | "stopped";
 
 export interface Gate {
   id: string;
   run: string;
-  /** G2 merge · G-$ run budget · G-day daily budget · G-sec security finding · G4 outbound publish (Growth Line, M3) */
-  kind: "G2" | "G-$" | "G-day" | "G-sec" | "G4";
+  /** G2 merge · G3 prod deploy (M4) · G-$ run budget · G-day daily budget · G-sec security finding · G4 outbound publish (Growth Line, M3) */
+  kind: "G2" | "G3" | "G-$" | "G-day" | "G-sec" | "G4";
   status: "open" | "approved" | "rejected";
   title: string;
   risk?: number;
@@ -59,7 +64,7 @@ export interface RunState {
   spec: TaskSpec;
   base: string;
   status: Status;
-  done: Partial<Record<Step, any>>;
+  done: Partial<Record<AnyStep, any>>;
   current?: Step;
   error?: string;
   costUsd: number;
@@ -86,6 +91,13 @@ export interface ForemanDeps {
   cortex?: Cortex | null;
   /** Writes lessons after a run. Without one, only evidence and people write memories. */
   commentator?: Commentator;
+  /** M4 Ops: deployers for ops.targets; defaults to the adapter CLIs on PATH. */
+  deployer?: (t: OpsTargetConfig) => Deployer;
+  /** SLO probes for the canary watch; defaults to HTTP fetches. */
+  probe?: Probe;
+  rateProbe?: RateProbe;
+  /** Test hook for the canary watch's clock. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export class Foreman {
@@ -136,7 +148,7 @@ export class Foreman {
           await this.capture(s);
           return this.state(id);
         }
-        const next = STEPS.find((st) => !(st in s.done));
+        const next = this.nextStep(s);
         if (!next) {
           this.ledger.append(id, "run.done", { costUsd: s.costUsd });
           continue;
@@ -180,7 +192,7 @@ export class Foreman {
     // A rejected G4 just kills the outbound request (outbound.rejected, by the Growth
     // Line); it must not fail the run that drafted it.
     if (g.kind === "G4") return this.state(g.run);
-    const step = g.kind === "G2" ? "gate" : g.kind === "G-sec" ? "scan" : "build";
+    const step = g.kind === "G2" ? "gate" : g.kind === "G-sec" ? "scan" : g.kind === "G3" ? (this.state(g.run).spec.ops ? "ops" : "deploy") : "build";
     this.ledger.append(g.run, "run.failed", { step, error: `rejected at ${g.kind}${reason ? `: ${reason}` : ""}` });
     const s = this.state(g.run);
     void this.capture(s); // await foreman.settled() to wait for it
@@ -282,7 +294,15 @@ export class Foreman {
 
   // ---------- steps ----------
 
-  private async step(step: Step, s: RunState): Promise<StepResult> {
+  /** The next step: ops actions run alone; otherwise the base pipeline, then deploy when the env has a target. */
+  private nextStep(s: RunState): AnyStep | undefined {
+    if (s.spec.ops) return "ops" in s.done ? undefined : "ops";
+    for (const st of STEPS) if (!(st in s.done)) return st;
+    if (this.opsTargetFor(s) && !("deploy" in s.done)) return "deploy";
+    return undefined;
+  }
+
+  private async step(step: AnyStep, s: RunState): Promise<StepResult> {
     switch (step) {
       case "kit": return this.kit(s);
       case "bay": return this.bayStep(s);
@@ -291,6 +311,8 @@ export class Foreman {
       case "scan": return this.scan(s);
       case "gate": return this.gate(s);
       case "merge": return this.merge(s);
+      case "deploy": return this.deploy(s);
+      case "ops": return this.opsAction(s);
     }
   }
 
@@ -300,7 +322,13 @@ export class Foreman {
     const scoped = scope.some((p) => p !== ".");
     const sparse = scoped ? [...new Set([...kit.sparse, s.spec.testDir])] : [];
     const context = await classify(s.spec.goal, s.spec.repo, scope);
-    const residency = await residencyFor(this.cfg, s.spec.repo, scope);
+    let residency = await residencyFor(this.cfg, s.spec.repo, scope);
+    if (this.cfg.airgapped) {
+      // Air-gapped: only local models may run, whatever the rules said.
+      const only = residency.only ? residency.only.filter((x) => x === "local") : ["local"];
+      residency = { ...residency, only, rules: [...residency.rules, "factory.airgapped → only local"] };
+      this.ledger.append(s.id, "poka.warning", { id: "PY026", message: "air-gapped mode: only local models may run this task" });
+    }
     if (residency.labels.length || residency.only) this.ledger.append(s.id, "run.tainted", residency);
     const routes = await this.routeRoles(s, context.bucket, residency);
     for (const role of ["tester", "builder"] as const) {
@@ -707,6 +735,117 @@ export class Foreman {
     return { commit, branch };
   }
 
+  // ---------- M4 Ops: the deploy step and ops actions ----------
+
+  /** The deploy target for this run's env, when one is configured (staging/prod only). */
+  private opsTargetFor(s: RunState): OpsTargetConfig | undefined {
+    const env = s.spec.env;
+    if (!env || (env !== "staging" && env !== "prod")) return undefined;
+    return this.cfg.ops.targets[env];
+  }
+
+  private makeDeployer(t: OpsTargetConfig): Deployer {
+    return this.deps.deployer ? this.deps.deployer(t) : makeDeployer(t.adapter);
+  }
+
+  /**
+   * Deploy the merged commit (M4 "Operate"). Staging is L3: automatic. Prod stops
+   * at the G3 gate unless the risk is below gates.G3_prod.auto_below_risk (or Patch
+   * Pilot is acting). Canary stages with an SLO watch; a burn rolls back and fails
+   * the run. Everything lands in the ledger: ops.deploy_started / ops.deployed /
+   * ops.rollback / ops.deploy_failed.
+   */
+  private async deploy(s: RunState): Promise<StepResult> {
+    const env = s.spec.env as "staging" | "prod";
+    const target = this.opsTargetFor(s)!;
+    const existing = s.gates.find((g) => g.kind === "G3");
+    if (existing?.status === "open") return "wait";
+    if (existing?.status === "rejected") throw new Error("rejected at G3 (deploy)");
+    if (!existing) {
+      const files: string[] = s.done.gate?.files ?? [];
+      const risk = riskScore({
+        env,
+        filesChanged: files,
+        newDependencies: 0,
+        externalEffect: false,
+        testCoverageOfDiff: (s.done.seal?.files?.length ?? 0) > 0 ? 0.7 : 0.2,
+        securityFindings: (s.done.scan?.counts?.medium ?? 0) + (s.done.scan?.blocking ?? 0),
+      });
+      const revision = String(s.done.merge?.commit ?? "");
+      const title = `Deploy ${revision.slice(0, 10)} (run ${s.id}) to ${env} via ${target.adapter} — canary ${this.cfg.ops.canary.stages.join("→")}%`;
+      const gate = this.openGate(s.id, "G3", title, risk.score, risk.reasons);
+      const auto = env === "staging" || !!s.spec.patchPilot || risk.score < this.cfg.g3AutoBelow;
+      if (!auto) return "wait";
+      this.ledger.append(s.id, "gate.approved", {
+        gate,
+        by: env === "staging" ? "policy (staging deploys are L3 auto)" : s.spec.patchPilot ? "patch-pilot (act, then notify)" : `policy (risk ${risk.score} < ${this.cfg.g3AutoBelow})`,
+      });
+    }
+    const revision = String(s.done.merge?.commit ?? "");
+    const avail = await deployerAvailable(target, this.cfg.airgapped);
+    if (!avail.ok) throw new Error(`the deployer for ${env} (${target.adapter}) is not available: ${avail.detail}`);
+    this.ledger.append(s.id, "ops.deploy_started", { env, target: target.name, adapter: target.adapter, revision });
+    const res = await deployWithCanary(target, this.makeDeployer(target), revision, this.cfg.ops.canary, {
+      probe: this.deps.probe, rateProbe: this.deps.rateProbe, sleep: this.deps.sleep,
+    });
+    if (!res.ok) {
+      this.ledger.append(s.id, "ops.rollback", { env, target: target.name, revision, burnedAt: res.burnedAt, detail: res.detail });
+      this.ledger.append(s.id, "ops.deploy_failed", { env, revision, detail: res.detail });
+      throw new Error(`deploy to ${env} failed: ${res.detail}`);
+    }
+    this.ledger.append(s.id, "ops.deployed", { env, target: target.name, adapter: target.adapter, revision, stages: res.stages, ms: res.ms });
+    return { env, target: target.name, revision, stages: res.stages, ms: res.ms };
+  }
+
+  /**
+   * An ops action: a runbook ("tfab ops run <name>") or "__deploy__" ("tfab ops deploy").
+   * Runbooks are the only way anything writes to prod (W8 8.3); on prod targets the
+   * action waits at G3, on staging it runs immediately.
+   */
+  private async opsAction(s: RunState): Promise<StepResult> {
+    const op = s.spec.ops!;
+    const targetName = op.target;
+    const target = this.cfg.ops.targets[targetName];
+    const rb = this.cfg.ops.runbooks[op.action];
+    const existing = s.gates.find((g) => g.kind === "G3");
+    if (existing?.status === "open") return "wait";
+    if (existing?.status === "rejected") throw new Error("rejected at G3 (ops action)");
+    if (!existing) {
+      const gate = rb?.gate ?? (targetName === "prod" ? "human" : "auto");
+      if (gate === "human") {
+        const title = op.action === "__deploy__"
+          ? `Deploy ${String(op.revision ?? "HEAD").slice(0, 10)} to ${targetName} (${target?.adapter ?? "no target"})`
+          : `Runbook "${op.action}" on ${targetName}${rb?.description ? ` — ${rb.description}` : ""}`;
+        this.openGate(s.id, "G3", title, targetName === "prod" ? 90 : 40, [`ops action on ${targetName}`, ...(rb?.on ?? [])]);
+        return "wait";
+      }
+    }
+    if (op.action === "__deploy__") {
+      if (!target) throw new Error(`no ops.targets.${targetName} configured`);
+      const revision = op.revision ?? (await gitOk(["rev-parse", "HEAD"], s.spec.repo));
+      const avail = await deployerAvailable(target, this.cfg.airgapped);
+      if (!avail.ok) throw new Error(`the deployer for ${targetName} (${target.adapter}) is not available: ${avail.detail}`);
+      this.ledger.append(s.id, "ops.deploy_started", { env: targetName, target: target.name, adapter: target.adapter, revision, manual: true });
+      const res = await deployWithCanary(target, this.makeDeployer(target), revision, this.cfg.ops.canary, {
+        probe: this.deps.probe, rateProbe: this.deps.rateProbe, sleep: this.deps.sleep,
+      });
+      if (!res.ok) {
+        this.ledger.append(s.id, "ops.rollback", { env: targetName, target: target.name, revision, burnedAt: res.burnedAt, detail: res.detail });
+        this.ledger.append(s.id, "ops.deploy_failed", { env: targetName, revision, detail: res.detail, manual: true });
+        throw new Error(`deploy to ${targetName} failed: ${res.detail}`);
+      }
+      this.ledger.append(s.id, "ops.deployed", { env: targetName, target: target.name, adapter: target.adapter, revision, stages: res.stages, ms: res.ms, manual: true });
+      return { deployed: targetName, revision, stages: res.stages };
+    }
+    if (!rb) throw new Error(`unknown runbook "${op.action}" (configured: ${Object.keys(this.cfg.ops.runbooks).join(", ") || "none"})`);
+    const tgtName = rb.target ?? targetName;
+    const tgt = this.cfg.ops.targets[tgtName];
+    const r = await execRunbook(rb, tgtName, s.id, tgt, this.cfg.timeoutSec * 1000);
+    this.ledger.append(s.id, "ops.runbook", { action: rb.name, target: tgtName, code: r.code, ms: r.ms, output: redact(tail(r.stdout + r.stderr, 1200)) });
+    if (r.code !== 0) throw new Error(`runbook "${rb.name}" failed (exit ${r.code}): ${tail(r.stderr, 200)}`);
+    return { action: rb.name, target: tgtName };
+  }
+
   // ---------- helpers ----------
 
   private routed(role: Role, spec: TaskSpec): boolean {
@@ -780,7 +919,7 @@ export class Foreman {
   }
 
   private openGate(run: string, kind: Gate["kind"], title: string, risk?: number, reasons?: string[]): string {
-    const gate = shortId({ G2: "g2", "G-day": "gd", "G-sec": "gs", "G-$": "gb", G4: "g4" }[kind]);
+    const gate = shortId({ G2: "g2", G3: "g3", "G-day": "gd", "G-sec": "gs", "G-$": "gb", G4: "g4" }[kind]);
     this.ledger.append(run, "gate.opened", { gate, kind, title, risk, reasons });
     return gate;
   }

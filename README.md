@@ -19,7 +19,7 @@ A vendor-neutral, human-gated software factory: coding agents from different ven
   <a href="https://bun.sh"><img alt="Bun" src="https://img.shields.io/badge/Bun-%E2%89%A5%201.2.21-141414?logo=bun"></a>
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-141414?logo=typescript">
   <a href="package.json"><img alt="Dependencies" src="https://img.shields.io/badge/dependencies-0-C93A10"></a>
-  <a href="#status-and-roadmap"><img alt="Status" src="https://img.shields.io/badge/status-M2%20alpha-C93A10"></a>
+  <a href="#status-and-roadmap"><img alt="Status" src="https://img.shields.io/badge/status-M4%20alpha-C93A10"></a>
 </p>
 
 ---
@@ -77,6 +77,8 @@ flowchart LR
     G -- low risk --> M[merge]
     G -- high risk --> H(["you approve or reject"]) --> M
     D -. budget spent .-> X(["budget gate"])
+    M -- "--env staging|prod" --> P["deploy<br/><sub>canary + SLO watch · G3 on prod</sub>"]
+    P -. SLO burn .-> R(["auto-rollback"])
 ```
 
 Every arrow is an event in the ledger. A run can stop anywhere (Andon, a crash, a gate waiting for you) and resume from the last completed step.
@@ -147,7 +149,12 @@ With `runtime.agents.in_bay: true` and the docker or apple-container driver, eve
 | `quota [--json]` | Each pool's window: runs and tokens used, the learned limit, when it resets |
 | `fitness [--observe] [--json]` | Which agent wins which kind of task: runs, reward, $/task. `--observe` first checks git for reverts and human edits |
 | `memory [list \| search <q> \| add <text> \| pending \| accept <id> \| reject <id> \| forget <id> \| reindex]` | What the factory remembers, and memory PRs |
-| `lint` | Check `factory.yaml` against the Poka-yoke rules |
+| `lint [--pack soc2,iso27001,hipaa]` | Check `factory.yaml` against the Poka-yoke rules + compliance policy packs |
+| `ops targets` | Deploy targets, adapter availability, runbooks |
+| `ops run <runbook> [--target prod]` / `ops deploy <env> [--revision sha]` | Run a runbook or deploy through the canary (G3 on prod) |
+| `ops metrics [--days 30]` | DORA: deploys/week, lead time p50, change-failure rate, MTTR |
+| `incident [--since 24] [--act]` | Read-only triage of recent failures; `--act` proposes a runbook behind G3 |
+| `audit export [--out dir]` / `audit verify <dir>` | Hash-chained, optionally signed audit bundle |
 | `up [--port]` | Start the local cockpit |
 
 ### Agents (harnesses)
@@ -321,6 +328,8 @@ Upstream tools appear as `<server>__<tool>`. Each call is recorded as `mcp.call`
 | PY024 | Files changed outside the task's `--scope` |
 | PY025 | An agent refused five or more permission requests in one attempt |
 | PY023 | An agent a residency rule or data label forbids for this repository (run fails before it starts) |
+| PY026 | Air-gapped mode (`factory.airgapped`) with a public host configured (error); bays are forced to `network: none` and routing is local-only |
+| PY027 | G3 auto-deploys to prod above risk 50 — keep prod behind a human gate |
 | PY003 | A memory that looks like it contains a secret (not saved) |
 
 ## Status and roadmap
@@ -361,7 +370,18 @@ Codex and Gemini over ACP need `codex login` and a first `gemini` sign-in before
 - **Cognee project graph** (`tfab graph`): repo markdown (docs, ADRs, AGENTS.md) plus ledger run traces, cognified into one `taktfab-project-graph-<project>` dataset.
 - **Gemba floor**: the cockpit's top section (`/api/floor`) — every run at its step, open gates, Andon, today's budget, fitness, bench champion, last Kaizen, Patch Pilot actions.
 
-There are 198 tests. The smolvm ones run where smolvm is installed and `oven/bun:1` is in its image cache. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`, and the real Cognee one only with `TF_COGNEE_URL=<url>`.
+**M4** adds operating and enterprise hardening. Done:
+
+- **Ops / deploy loop**: `ops.targets` with adapters (kamal, fly, railway, coolify over HTTP, webhook). A run with `--env staging|prod` gets a `deploy` step after merge — staging deploys automatically (L3), prod stops at the **G3** gate (`gates.G3_prod`, auto only below `auto_below_risk`). Canary stages (`ops.canary.stages: [5, 25, 100]`) with an SLO watch (health URL + error-rate URL) between stages; a burn rolls back automatically (`ops.rollback`) and fails the run.
+- **Runbooks**: `ops.runbooks` are the only actions that write to prod (W8 8.3). `tfab ops run <name>` — G3-gated on prod, immediate on staging. `tfab incident` triages the ledger read-only and proposes the matching runbook behind a G3 gate. `tfab ops deploy <env> [--revision sha]` deploys by hand through the same canary.
+- **DORA metrics** from the ledger (`tfab ops metrics`, and the Ops section of the Gemba floor): deploys/week, lead time p50, change-failure rate, MTTR p50.
+- **Audit export**: `tfab audit export` writes a hash-chained `events-*.jsonl` plus a `manifest-*.json` (HMAC-signed when `audit.signing_key` is set); exports chain via `prev_head`, so a missing or edited export is detectable. `tfab audit verify <dir>` re-checks chain + signature. Cockpit: `/api/audit/export` (admin), `/api/audit/verify`.
+- **SCIM 2.0** (`auth.scim`): `/scim/v2` Users + Groups on the cockpit behind one bearer token, mapped to RBAC roles by group; `issue_tokens: true` returns a personal cockpit bearer token once, on create.
+- **SAML 2.0 SP** (`auth.saml`): `/saml/metadata`, `/saml/login`, `/saml/acs` — responses verified against the IdP certificate (RS256 + SHA-256 digest, enveloped-signature profile), conditions and audience checked, session cookie set with the mapped role.
+- **Policy packs** (`policy_packs: [soc2, iso27001, hipaa]`, or `tfab lint --pack soc2`): compliance requirements as lint findings — cockpit auth, signed audit exports, scanner coverage, auto-merge thresholds, pinned MCP servers, PHI labels local-only.
+- **Air-gapped mode** (`factory.airgapped: true`): PY026 errors on any public host in the config, bays forced to `network: none`, routing implicitly local-only.
+
+There are 303 tests. The smolvm ones run where smolvm is installed and `oven/bun:1` is in its image cache. The ones that use real gitleaks and osv-scanner run only where those are installed. The ones that use real ACP agents run only with `TF_REAL_AGENTS=1`, because they spend your subscription. The ones that use a real local model run only with `TF_LOCAL_MODEL=<model>`, and the real Cognee one only with `TF_COGNEE_URL=<url>`.
 
 Known limits:
 
@@ -371,7 +391,7 @@ Known limits:
 - "Merge" is a local `git merge`; there are no hosted pull requests yet.
 - Failed runs keep their bay in `.taktfab/bays/` for inspection; there is no cleanup command yet.
 
-**Next (M3):** "Sells" and "Scales" — marketing/sales roles with G4 gates, mobile approvals, Postgres + NATS swarm mode, Kata/Firecracker drivers, SSO/RBAC, Superplane integration, and the Ops role (Kamal/Coolify) with staging/canary. See [BLUEPRINT.md](BLUEPRINT.md) and [docs/workstreams.md](docs/workstreams.md).
+**Next (M5):** the remaining W5/W6 proof and moat items — public benchmark adapter (SWE-bench/Terminal-Bench), the bare-vs-factory experiment, the red-team suite, factory-config CI, and the Community Fitness Index client (opt-in, k-anonymous). See [BLUEPRINT.md](BLUEPRINT.md) and [docs/workstreams.md](docs/workstreams.md).
 
 ## The vocabulary
 

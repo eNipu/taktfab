@@ -24,7 +24,7 @@ import { quotaStatus } from "./quota";
 import { makeScanner, SCANNERS } from "./security";
 import { serve } from "./server";
 
-const HELP = `tfab — your AI team, on takt (M2)
+const HELP = `tfab — your AI team, on takt (M4)
 
 Usage:
   tfab init                         write factory.yaml and .taktfab/ here
@@ -75,6 +75,24 @@ Usage:
                                     9.3: generate the static landing page (SEO meta, JSON-LD,
                                     sitemap) from docs + launch kits; A/B headline via PostHog
   tfab router serve [--port 7171]   the token router as an OpenAI-compatible proxy on loopback
+  tfab ops targets                  deploy targets and whether their adapter is available
+  tfab ops run <runbook> [--target prod]
+                                    run a named runbook (the only prod writes, W8 8.3);
+                                    on prod it waits at G3, on staging it runs at once
+  tfab ops deploy <staging|prod> [--revision sha]
+                                    deploy a revision with the canary + SLO watch (G3 on prod)
+  tfab ops metrics [--days 30] [--json]
+                                    DORA from the ledger: deploys/wk, lead time p50, CFR, MTTR
+  tfab incident [--since 24] [--json] [--act]
+                                    read-only triage of recent failures; --act opens a G3-gated
+                                    ops run with the proposed runbook
+  tfab audit export [--out dir] [--json]
+                                    hash-chained event bundle + manifest (signed when audit.signing_key
+                                    is set); chains to the previous export via prev_head
+  tfab audit verify <dir> [--json]  recompute the chain + manifest signature
+  tfab lint [--pack soc2,iso27001,hipaa]
+                                    Poka-yoke lint of factory.yaml + compliance policy packs
+                                    (policy_packs in factory.yaml are always linted)
 
 Global flags: --config <factory.yaml> --driver local|docker|apple-container|smolvm|kata`;
 
@@ -174,6 +192,12 @@ function narrate(ledger: Ledger, run: () => string | undefined) {
       "growth.eval": `${d.pass ? "✓" : C.sig("✗")} brand-voice eval ${d.target}: score ${Number(d.score).toFixed(2)}${d.notes?.length ? C.dim(` (${d.notes.join("; ")})`) : ""} — shown at the gate`,
       "notify.sent": C.dim(`  📱 pushed gate ${d.gate} to ${d.channel}`),
       "notify.failed": C.sig(`  ✗ push failed: ${d.error ?? d.status}`),
+      "ops.deploy_started": `  ⇢ deploy to ${d.env} via ${d.adapter} · ${String(d.revision ?? "").slice(0, 10)}`,
+      "ops.deployed": C.bold(`  ✓ deployed to ${d.env} (${(d.stages ?? []).join("→")}%) · ${Math.round((d.ms ?? 0) / 1000)}s`),
+      "ops.rollback": C.sig(`  ⚠ auto-rollback on ${d.env}: ${d.detail}`),
+      "ops.deploy_failed": C.sig(`  ✗ deploy to ${d.env} failed: ${d.detail}`),
+      "ops.runbook": `  ⚙ runbook "${d.action}" on ${d.target}: exit ${d.code}`,
+      "run.tainted": C.dim(`  labels: ${(d.labels ?? []).join(", ") || "none"}${(d.rules ?? []).length ? " · " + d.rules.join("; ") : ""}`),
       "memory.recalled": C.dim(`  memory: ${d.ids?.length} for the ${d.role} (${d.tokens} tokens)`),
       "memory.written": d.duplicateOf ? C.dim(`  memory: already known (${d.duplicateOf})`) : `  memory: ${d.pending ? `memory PR ${d.id} (${d.why}) · tfab memory accept ${d.id}` : `remembered ${d.id}`} ${C.dim(`(${d.scope}, ${d.trust})`)}`,
     };
@@ -236,7 +260,9 @@ async function main() {
 
   if (cmd === "lint") {
     const { cfg } = await open(flags);
-    const f = lintConfig(cfg);
+    const packs = typeof flags.pack === "string" ? flags.pack.split(",").map((s) => s.trim()).filter(Boolean) : [];
+    const f = lintConfig(cfg, packs);
+    if (packs.length) console.log(C.dim(`policy packs: ${[...new Set([...cfg.policyPacks, ...packs])].join(", ")}`));
     if (!f.length) return console.log("Poka-yoke: no findings.");
     for (const x of f) console.log(`${x.level === "error" ? C.sig("error") : "warn "} ${x.id}  ${x.message}`);
     if (f.some((x) => x.level === "error")) process.exitCode = 1;
@@ -603,6 +629,110 @@ async function main() {
     for (const f of Object.keys(r.files)) console.log(`  ${f}`);
     console.log(C.dim("  deploy this dir from the Ops role (staging/canary, G3); content comes from README/docs + launch-kit drafts"));
     return;
+  }
+
+  if (cmd === "ops") {
+    const { deployerAvailable, doraMetrics } = await import("./ops");
+    const sub = pos[1] ?? "targets";
+    if (sub === "targets") {
+      const ts = Object.values(cfg.ops.targets);
+      if (!ts.length) return console.log('No ops.targets configured (add an "ops:" section to factory.yaml).');
+      for (const t of ts) {
+        const a = await deployerAvailable(t, cfg.airgapped);
+        console.log(`${a.ok ? "✓" : C.sig("○")} ${C.bold(t.name.padEnd(10))} ${t.adapter.padEnd(9)} ${C.dim(a.detail)}${t.healthUrl ? C.dim(` · slo ${t.healthUrl}`) : ""}`);
+      }
+      const rbs = Object.values(cfg.ops.runbooks);
+      if (rbs.length) {
+        console.log(C.bold("Runbooks (the only prod writes)"));
+        for (const r of rbs) console.log(`  ${C.bold(r.name.padEnd(16))} target ${r.target ?? "—"} · gate ${r.gate ?? "human"} ${C.dim(r.description ?? "")}`);
+      }
+      return;
+    }
+    if (sub === "metrics") {
+      const d = doraMetrics(ledger, Number(typeof flags.days === "string" ? flags.days : 30));
+      if (flags.json) return console.log(JSON.stringify(d, null, 2));
+      console.log(C.bold(`DORA · last ${d.windowDays} days`));
+      console.log(`  deploys ${d.deploys} (${d.deployFrequencyPerWeek}/week) · rollbacks ${d.rollbacks} · change-failure rate ${d.changeFailureRate === null ? "—" : (d.changeFailureRate * 100).toFixed(0) + "%"}`);
+      console.log(`  lead time p50 ${d.leadTimeP50Min === null ? "—" : d.leadTimeP50Min + " min"} · MTTR p50 ${d.mttrP50Min === null ? "—" : d.mttrP50Min + " min"}`);
+      for (const x of d.lastDeploys) console.log(C.dim(`  ${x.ts.slice(0, 19).replace("T", " ")} ${x.run} → ${x.env} ${x.revision}`));
+      for (const x of d.lastRollbacks) console.log(C.sig(`  ${x.ts.slice(0, 19).replace("T", " ")} ${x.run} ⚠ rollback: ${x.detail}`));
+      return;
+    }
+    if (sub === "run" || sub === "deploy") {
+      const name = sub === "deploy" ? "__deploy__" : pos[2];
+      const target = typeof flags.target === "string" ? flags.target : (sub === "deploy" ? pos[2] : "prod");
+      if (!name || !target) { console.error(`usage: tfab ops ${sub} ${sub === "deploy" ? "<staging|prod>" : "<runbook>"} [--target prod] [--revision sha]`); process.exit(2); }
+      if (sub === "run" && !cfg.ops.runbooks[name]) { console.error(`unknown runbook "${name}" (configured: ${Object.keys(cfg.ops.runbooks).join(", ") || "none"})`); process.exit(2); }
+      if (sub === "deploy" && !cfg.ops.targets[target]) { console.error(`no ops.targets.${target} configured`); process.exit(2); }
+      let id: string | undefined;
+      const stop = narrate(ledger, () => id);
+      id = await foreman.start({
+        goal: `${sub === "deploy" ? "deploy" : `runbook ${name}`} on ${target}`,
+        repo: resolve(typeof flags.repo === "string" ? flags.repo : "."),
+        testCmd: "true", testDir: ".",
+        env: target === "prod" ? "prod" : target === "staging" ? "staging" : "dev",
+        ops: { action: name, target, revision: typeof flags.revision === "string" ? flags.revision : undefined },
+      });
+      console.log(C.bold(`run ${id}`) + C.dim(` · ops ${name} on ${target}`));
+      const s = await foreman.run(id);
+      stop();
+      console.log();
+      printRun(s);
+      if (s.status === "failed") process.exitCode = 1;
+      return;
+    }
+    console.error('usage: tfab ops targets | run <runbook> [--target prod] | deploy <env> [--revision sha] | metrics [--days 30]');
+    process.exit(2);
+  }
+
+  if (cmd === "incident") {
+    const { triageIncident } = await import("./ops");
+    const since = Number(typeof flags.since === "string" ? flags.since : 24);
+    const rep = triageIncident(ledger, cfg, since);
+    if (flags.json) return console.log(JSON.stringify(rep, null, 2));
+    for (const l of rep.summary) console.log(l);
+    if (!rep.total) return;
+    if (flags.act) {
+      if (!rep.proposed) { console.log(C.dim("no runbook matches these events (set ops.runbooks.<name>.on keywords)")); return; }
+      const target = typeof flags.target === "string" ? flags.target : "prod";
+      const id = await foreman.start({
+        goal: `incident: run "${rep.proposed}" on ${target} (triage of last ${since}h)`,
+        repo: resolve(typeof flags.repo === "string" ? flags.repo : "."),
+        testCmd: "true", testDir: ".", env: target === "prod" ? "prod" : "dev",
+        ops: { action: rep.proposed, target },
+      });
+      console.log(C.sig(`⏸ run ${id} — waiting at G3 · tfab approve <gate>`));
+      const s = await foreman.run(id);
+      return printRun(s);
+    }
+    return;
+  }
+
+  if (cmd === "audit") {
+    const { exportAudit, verifyAudit } = await import("./audit");
+    const sub = pos[1] ?? "export";
+    if (sub === "export") {
+      const out = typeof flags.out === "string" ? flags.out : undefined;
+      if (out) cfg.audit.outDir = resolve(out);
+      const r = exportAudit(ledger, cfg);
+      const v = verifyAudit(r.dir, cfg.audit.signingKey);
+      if (flags.json) return console.log(JSON.stringify({ ...r, verify: v }, null, 2));
+      console.log(`${C.bold("audit export")} → ${r.dir}`);
+      console.log(`  ${r.manifest.events} events · head ${r.manifest.head.slice(0, 12)}… · prev_head ${String(r.manifest.prev_head).slice(0, 12)}…${r.manifest.sig ? " · signed " + r.manifest.sig.slice(0, 24) + "…" : " · unsigned (set audit.signing_key)"}`);
+      console.log(`  verify: ${v.ok ? C.bold("ok") : C.sig("BROKEN: " + (v.error ?? `at event ${v.brokenAt}`))}`);
+      if (!v.ok) process.exitCode = 1;
+      return;
+    }
+    if (sub === "verify") {
+      const dir = pos[2] ? resolve(pos[2]) : cfg.audit.outDir;
+      const v = verifyAudit(dir, cfg.audit.signingKey);
+      if (flags.json) return console.log(JSON.stringify(v, null, 2));
+      console.log(v.ok ? `audit bundle verified · ${v.count} events${v.sigOk ? " · signature ok" : ""}` : C.sig(`audit bundle BROKEN: ${v.error ?? `at event ${v.brokenAt}`}`));
+      if (!v.ok) process.exitCode = 1;
+      return;
+    }
+    console.error("usage: tfab audit export [--out dir] | tfab audit verify <dir>");
+    process.exit(2);
   }
 
   if (cmd === "up") {

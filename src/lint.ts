@@ -1,8 +1,12 @@
 // Poka-yoke, layer 1: lint the factory itself. M0 covers the rules that
 // apply to factory.yaml; skill/MCP/plugin admission scans come in M1.
+// M4 adds PY026 (air-gapped violations), PY027 (prod auto-deploy threshold) and
+// the compliance policy packs (policy_packs: [soc2, iso27001, hipaa]).
 import { existsSync, statSync } from "node:fs";
+import { airgapViolations } from "./airgap";
 import type { Config } from "./config";
 import { familyOf, parseArm } from "./harness";
+import { lintWithPacks } from "./policypack";
 
 export interface Finding {
   id: string;
@@ -13,7 +17,7 @@ export interface Finding {
 const SUBSCRIPTION_HARNESSES = new Set(["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli"]);
 const WEB_TOOLS = ["web-fetch", "web.search", "web.fetch"];
 
-export function lintConfig(cfg: Config): Finding[] {
+export function lintConfig(cfg: Config, extraPacks: string[] = []): Finding[] {
   const out: Finding[] = [];
   const b = cfg.roles.builder, t = cfg.roles.tester;
 
@@ -94,5 +98,13 @@ export function lintConfig(cfg: Config): Finding[] {
   if (cfg.g2AutoBelow > 50) {
     out.push({ id: "PY014", level: "warn", message: `G2 auto-merges below risk ${cfg.g2AutoBelow}; above 50 includes production and sensitive-path changes.` });
   }
+  if (cfg.g3AutoBelow > 50) {
+    out.push({ id: "PY027", level: "warn", message: `G3 auto-deploys to prod below risk ${cfg.g3AutoBelow}; above 50 includes sensitive-path changes. Keep prod behind a human gate.` });
+  }
+  if (cfg.airgapped) {
+    for (const v of airgapViolations(cfg)) out.push({ id: "PY026", level: "error", message: v });
+    if (cfg.network !== "none") out.push({ id: "PY026", level: "error", message: `factory.airgapped forces runtime.defaults.network to "none" (it is "${cfg.network}")` });
+  }
+  out.push(...lintWithPacks(cfg, extraPacks));
   return out;
 }

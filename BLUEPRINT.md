@@ -498,6 +498,15 @@ On 16 GB: drop to one bay and a 7–8B local model for the Commentator and triag
 - Marketing/Sales roles with G4 gates (Postiz, Twenty CRM), mobile approvals.
 - Postgres + NATS swarm mode, Kata/Firecracker drivers, SSO/RBAC, Superplane integration.
 
+**M4 — "Operates" + "Hardens" (W8 Ops/SRE + the W10 enterprise remainder).**
+- Ops role and the deploy loop: `ops.targets` with adapters (Kamal, Fly, Coolify, Railway, webhook); after merge, a run with `--env staging|prod` gets a `deploy` step — staging deploys automatically (L3), prod stops at the **G3** gate (auto only below a configured risk). Canary stages (`ops.canary.stages: [5, 25, 100]`) with an SLO watch between stages; a burn rolls back automatically and fails the run (`ops.rollback`).
+- Runbook-only prod writes: `ops.runbooks` are the only actions agents/humans run against prod (`tfab ops run <name>`), gated at G3 on prod. `tfab incident` triages the ledger read-only and proposes a runbook behind a G3 gate.
+- DORA metrics from the ledger (deploy frequency, lead time, change-failure rate, MTTR) on the Gemba floor and `tfab ops metrics`.
+- Audit export: `tfab audit export` writes a hash-chained event bundle plus a manifest (optionally HMAC-signed, `audit.signing_key`); `tfab audit verify` re-checks it. Cockpit: `/api/audit/export` (admin).
+- SCIM 2.0 provisioning (`auth.scim`) and a SAML 2.0 SP (`auth.saml`) on the cockpit, both mapping to the RBAC roles; SCIM can issue per-user bearer tokens (`issue_tokens`).
+- Policy packs (`policy_packs: [soc2, iso27001, hipaa]`): data-driven lint bundles (`tfab lint --pack …`) that turn compliance requirements into PY findings.
+- Air-gapped mode (`factory.airgapped: true`): lint PY026 fails any config pointing at a public host, bays are forced to `network: none`, and routing is implicitly local-only.
+
 **North-star metrics:** cost per merged PR · % of PRs merged without human edits · reverts within 7 days · CVE MTTR · approvals per day per human (lower is better at equal quality).
 
 ---

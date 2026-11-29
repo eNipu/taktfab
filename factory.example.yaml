@@ -8,6 +8,10 @@ factory:
   name: my-startup
   commercial: false          # true => subscription harness mode disabled; API keys / enterprise plans only
   timezone: Europe/Berlin
+  # airgapped: true          # M4 "Harden": no public host anywhere in the config (PY026 errors), every bay
+                             # forced to network: none, and routing is implicitly local-only
+# policy_packs: [soc2, iso27001, hipaa]   # M4 "Harden": compliance lint bundles; every `tfab lint` and `tfab task`
+                             # enforces them (also ad hoc: tfab lint --pack soc2)
 
 state:
   store: sqlite://./.taktfab/ledger.db     # swarm (M3): postgres://user:pass@host:5432/db — shared ledger, no dependency (wire client in src/pg.ts)
@@ -174,9 +178,47 @@ gates:                                      # Jidoka: stop the line, call a huma
   G1_design:   { when: "role == architect", approve: human }
   G2_merge:    { when: "risk < 30", approve: auto, else: human }
   G3_prod:     { approve: human, canary: 5%, auto_rollback: slo_burn }
+                  # M4: the deploy step after merge uses G3. approve: human (default), or
+                  # auto_below_risk: 20 to auto-deploy prod below risk 20. Staging deploys are L3: automatic.
   G4_external: { approve: human, always: true }
   G_sec:       { when: "severity >= high", approve: human }
   channels: [web, mobile_push, slack, telegram]
+
+# ---------- Ops (M4 "Operate", W8) ----------
+# After merge, a run with --env staging|prod gets a deploy step to ops.targets.<env>.
+# Staging deploys automatically (L3); prod waits at G3. Canary stages with an SLO
+# watch between them; a burn rolls back automatically (ops.rollback) and fails the run.
+ops:
+  targets:
+    staging:
+      adapter: webhook                  # kamal | fly | railway | coolify | webhook
+      url: http://127.0.0.1:9000/deploy-hook
+      health_url: http://127.0.0.1:9000/health      # canary watch: must answer 2xx
+      # error_rate_url: …               # optional JSON {"error_rate": 0.003}; burn above max_error_rate
+      max_error_rate: 0.01
+    prod:
+      adapter: kamal
+      destination: production
+      # app: myapp · args: [--skip-push] · env: { KAMAL_REGISTRY_PASSWORD: env:KAMAL_REGISTRY_PASSWORD }
+      # coolify: { adapter: coolify, url: https://coolify.example.com, api_key: env:COOLIFY_API_KEY, uuid: <app-uuid> }
+      # fly:     { adapter: fly, app: myapp }   ·  railway: { adapter: railway, service: web }
+  canary: { stages: [5, 25, 100], watch: 60s, interval: 5s, max_failures: 2 }
+  runbooks:                               # the ONLY way anything writes to prod (8.3); `tfab ops run <name>`
+    restart:                              # on prod waits at G3, on staging runs immediately
+      target: prod
+      command: kamal app restart --destination {{target}}
+      description: restart the web app on prod
+      on: [timeout, 5xx, "connection refused"]   # `tfab incident` proposes this when these appear
+    rollback:
+      target: prod
+      command: kamal rollback --destination {{target}}
+      on: [rollback, "slo burn", regression]
+
+# ---------- Audit export (M4 "Harden", W10) ----------
+audit:
+  out: audit                              # tfab audit export writes events-*.jsonl + manifest-*.json here
+  # signing_key: env:TFAB_AUDIT_KEY        # HMAC-SHA-256 manifest signature; tfab audit verify checks it
+  # Exports chain (manifest.prev_head), so a missing or edited export is detectable.
 
 # ---------- Cockpit auth (M3 "Scales": RBAC; OIDC/SSO arrives with team/swarm mode) ----------
 auth:
@@ -192,6 +234,20 @@ auth:
     redirect_uri: http://127.0.0.1:7070/callback
     role_claim: groups
     role_map: { taktfab-admin: admin, taktfab-approver: approver }   # unmatched → viewer
+  # scim:                                  # M4: SCIM 2.0 provisioning at /scim/v2 (Users, Groups), bearer below
+  #   bearer_token: env:SCIM_BEARER_TOKEN
+  #   issue_tokens: true                   # return a personal cockpit bearer token once, on user create
+  #   role_claim: groups
+  #   role_map: { taktfab-admin: admin, taktfab-approver: approver }
+  # saml:                                  # M4: SAML 2.0 SP at /saml/metadata · /saml/login · /saml/acs
+  #   entity_id: https://cockpit.example.com
+  #   acs_url: https://cockpit.example.com/saml/acs
+  #   idp:
+  #     sso_url: https://idp.example.com/sso
+  #     entity_id: https://idp.example.com
+  #     certificate: env:IDP_CERT_PEM      # PEM; responses are verified with it (RS256)
+  #   role_attribute: groups
+  #   role_map: { taktfab-admin: admin }
 
 # ---------- Growth Line (M3) ----------
 # The "Growth Line" plugin (D9): feature.shipped → launch-kit draft; outbound

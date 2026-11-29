@@ -36,6 +36,79 @@ export interface SecurityConfig {
   triage: "annotate" | "filter" | "off";
 }
 
+// ---------- M4: Ops (W8) ----------
+
+/** One deploy target (ops.targets.<env>): where a merged run is shipped. */
+export interface OpsTargetConfig {
+  name: string;
+  /** kamal | fly | coolify | railway | webhook */
+  adapter: string;
+  /** kamal: --destination; fly: --app; railway: --service; coolify: app uuid; webhook: POST url. */
+  destination?: string;
+  app?: string;
+  service?: string;
+  uuid?: string;
+  /** HTTP adapters (coolify) and webhooks: API base / hook URL. */
+  url?: string;
+  apiKey?: string;
+  /** Extra argv appended to the adapter CLI (kamal/fly/railway). */
+  args: string[];
+  /** Extra env for the adapter CLI; values "env:NAME" are resolved at run time, never stored. */
+  env: Record<string, string>;
+  /** SLO probes for the canary watch: health must answer 2xx; error-rate JSON must stay under max_error_rate. */
+  healthUrl?: string;
+  errorRateUrl?: string;
+  maxErrorRate: number;
+}
+
+/** A named runbook action (ops.runbooks): the ONLY way anything writes to prod (W8 8.3). */
+export interface RunbookConfig {
+  name: string;
+  /** Which target this acts on (ops.targets.<name>); defaults to the target named like the runbook env. */
+  target?: string;
+  /** Shell command; {{run}} and {{target}} are substituted. Secrets go in env values, not here. */
+  command: string;
+  description?: string;
+  /** "human" (default for prod targets) gates the action at G3; "auto" runs it immediately. */
+  gate?: "human" | "auto";
+  /** Keywords that make `tfab incident` propose this runbook. */
+  on: string[];
+}
+
+export interface OpsConfig {
+  targets: Record<string, OpsTargetConfig>;
+  runbooks: Record<string, RunbookConfig>;
+  canary: { stages: number[]; watchMs: number; intervalMs: number; maxFailures: number };
+}
+
+// ---------- M4: enterprise hardening (W10 remainder) ----------
+
+export interface ScimConfig {
+  /** Bearer token the IdP uses against /scim/v2 (env:NAME resolved). */
+  bearer: string;
+  /** Issue a personal cockpit bearer token per provisioned user (returned once, on create). */
+  issueTokens: boolean;
+  roleClaim: string;
+  roleMap: Record<string, "viewer" | "approver" | "admin">;
+}
+
+export interface SamlConfig {
+  entityId: string;
+  acsUrl: string;
+  idpSsoUrl: string;
+  idpEntityId: string;
+  /** IdP signing certificate, PEM (env:NAME resolved). */
+  certificate: string;
+  roleAttribute: string;
+  roleMap: Record<string, "viewer" | "approver" | "admin">;
+}
+
+export interface AuditConfig {
+  outDir: string;
+  /** HMAC key for the export manifest (env:NAME resolved); exports are signed when set. */
+  signingKey?: string;
+}
+
 export interface Config {
   name: string;
   commercial: boolean;
@@ -69,6 +142,16 @@ export interface Config {
   g1: "human" | "auto";
   /** Merge without asking when the risk score is below this. 0 = always ask. */
   g2AutoBelow: number;
+  /** Prod deploy (G3) without asking below this risk. 0 = always ask. Staging deploys are L3: automatic. */
+  g3AutoBelow: number;
+  /** M4 "Harden": air-gapped mode — no public hosts anywhere, bays forced to network none, routing local-only. */
+  airgapped: boolean;
+  /** Compliance packs linted with every `tfab lint` (soc2, iso27001, hipaa). */
+  policyPacks: string[];
+  /** M4 Ops: deploy targets, runbooks, canary/SLO watch. */
+  ops: OpsConfig;
+  /** M4 audit export (W10): where `tfab audit export` writes, and the manifest signing key. */
+  audit: AuditConfig;
   /** Growth Line (W9, M3): launch-kit drafts on feature.shipped; every outbound send waits at G4. */
   growth: {
     enabled: boolean; channels: string[]; postizUrl?: string; postizApiKey?: string; postizIntegrations: Record<string, string>;
@@ -96,6 +179,10 @@ export interface Config {
       redirectUri: string; roleClaim: string;
       roleMap: Record<string, "viewer" | "approver" | "admin">;
     };
+    /** SCIM 2.0 provisioning (M4): /scim/v2 Users+Groups on the cockpit, mapped to roles. */
+    scim?: ScimConfig;
+    /** SAML 2.0 SP (M4): /saml/metadata, /saml/login, /saml/acs on the cockpit. */
+    saml?: SamlConfig;
     /** HMAC key for the cockpit session cookie (env:TFAB_SESSION_SECRET); random per boot if unset. */
     sessionSecret: string;
   };
@@ -139,16 +226,20 @@ export function normalize(raw: any, baseDir: string): Config {
   }
 
   const driver = (raw.runtime?.driver ?? "local") as Driver;
+  const airgapped = !!(raw.factory?.airgapped ?? raw.airgapped);
   return {
     name: raw.factory?.name ?? "factory",
     commercial: !!raw.factory?.commercial,
+    airgapped,
+    policyPacks: Array.isArray(raw.policy_packs) ? raw.policy_packs.map(String) : [],
     baseDir,
     stateDir: dirname(ledgerPath),
     storeUrl: store,
     ledgerPath,
     driver: DRIVERS.includes(driver) ? driver : "local",
     image: raw.runtime?.image ?? "oven/bun:1",
-    network: raw.runtime?.defaults?.network ?? "none",
+    // air-gapped: bays never get a network, whatever was configured
+    network: airgapped ? "none" : (raw.runtime?.defaults?.network ?? "none"),
     egressAllow: Array.isArray(raw.runtime?.defaults?.egress_allow) ? raw.runtime.defaults.egress_allow.map(String) : [],
     timeoutSec: parseDuration(raw.runtime?.defaults?.timeout ?? "45m"),
     perRunUsd: Number(raw.budgets?.per_run_usd ?? 3),
@@ -183,6 +274,9 @@ export function normalize(raw: any, baseDir: string): Config {
     }])),
     g1: raw.gates?.G1_design?.approve === "auto" ? "auto" : "human",
     g2AutoBelow,
+    g3AutoBelow: g3AutoBelow(raw),
+    ops: opsConfig(raw),
+    audit: auditConfig(raw, dirname(ledgerPath)),
     growth: growthConfig(raw),
     notify: notifyConfig(raw),
     auth: authConfig(raw),
@@ -230,6 +324,70 @@ function growthConfig(raw: any): Config["growth"] {
   };
 }
 
+/** gates.G3_prod: prod deploys auto-approve below this risk (0 = always ask; staging is always L3-auto). */
+function g3AutoBelow(raw: any): number {
+  const g3 = raw.gates?.G3_prod ?? {};
+  if (g3.approve === "auto" && typeof g3.auto_below_risk !== "number") return 100;
+  if (typeof g3.auto_below_risk === "number") return g3.auto_below_risk;
+  const mm = /risk\s*<\s*(\d+)/.exec(String(g3.when ?? ""));
+  return mm ? Number(mm[1]) : 0;
+}
+
+const secret = (v: unknown) => (typeof v === "string" && v.startsWith("env:") ? process.env[v.slice(4)] : v === undefined ? undefined : String(v));
+
+/** ops: deploy targets, runbooks, canary/SLO. Targets are keyed by env name (staging, prod). */
+function opsConfig(raw: any): OpsConfig {
+  const o = raw.ops ?? {};
+  const targets: Record<string, OpsTargetConfig> = {};
+  for (const [name, t] of Object.entries<any>(o.targets ?? {})) {
+    if (!t?.adapter) continue;
+    targets[name] = {
+      name,
+      adapter: String(t.adapter),
+      destination: t.destination ? String(t.destination) : undefined,
+      app: t.app ? String(t.app) : undefined,
+      service: t.service ? String(t.service) : undefined,
+      uuid: t.uuid ? String(t.uuid) : undefined,
+      url: t.url ? String(t.url) : undefined,
+      apiKey: secret(t.api_key),
+      args: Array.isArray(t.args) ? t.args.map(String) : [],
+      env: Object.fromEntries(Object.entries<any>(t.env ?? {}).map(([k, v]) => [k, String(v)])),
+      healthUrl: t.health_url ? String(t.health_url) : undefined,
+      errorRateUrl: t.error_rate_url ? String(t.error_rate_url) : undefined,
+      maxErrorRate: Number(t.max_error_rate ?? 0.01),
+    };
+  }
+  const runbooks: Record<string, RunbookConfig> = {};
+  for (const [name, r] of Object.entries<any>(o.runbooks ?? {})) {
+    if (!r?.command) continue;
+    runbooks[name] = {
+      name,
+      target: r.target ? String(r.target) : undefined,
+      command: String(r.command),
+      description: r.description ? String(r.description) : undefined,
+      gate: r.gate === "auto" ? "auto" : "human",
+      on: Array.isArray(r.on) ? r.on.map(String) : [],
+    };
+  }
+  const c = o.canary ?? {};
+  return {
+    targets,
+    runbooks,
+    canary: {
+      stages: Array.isArray(c.stages) && c.stages.length ? c.stages.map(Number) : [5, 25, 100],
+      watchMs: parseDuration(c.watch ?? "60s") * 1000,
+      intervalMs: parseDuration(c.interval ?? "5s") * 1000,
+      maxFailures: Number(c.max_failures ?? 2),
+    },
+  };
+}
+
+/** audit: export directory + optional manifest signing key. */
+function auditConfig(raw: any, stateDir: string): AuditConfig {
+  const a = raw.audit ?? {};
+  return { outDir: resolve(stateDir, String(a.out ?? "audit")), signingKey: secret(a.signing_key) || undefined };
+}
+
 /** queue.driver: "inproc" (default) or "nats://host:4222" — the swarm work queue. */
 function queueConfig(raw: any): Config["queue"] {
   const d = String(raw.queue?.driver ?? "inproc");
@@ -255,7 +413,28 @@ function authConfig(raw: any): Config["auth"] {
         roleMap: Object.fromEntries(Object.entries<any>(o.role_map ?? {}).filter(([_, r]) => roles.includes(r)).map(([k, r]) => [k, r])) as Record<string, "viewer" | "approver" | "admin">,
       }
     : undefined;
-  return { tokens, oidc, sessionSecret: secret(raw.auth?.session_secret) || crypto.randomUUID() };
+  const s = raw.auth?.scim;
+  const scim = s?.bearer_token
+    ? {
+        bearer: secret(s.bearer_token) ?? "",
+        issueTokens: s.issue_tokens === true,
+        roleClaim: String(s.role_claim ?? "groups"),
+        roleMap: Object.fromEntries(Object.entries<any>(s.role_map ?? {}).filter(([_, r]) => roles.includes(r)).map(([k, r]) => [k, r])) as Record<string, "viewer" | "approver" | "admin">,
+      }
+    : undefined;
+  const sa = raw.auth?.saml;
+  const saml = sa?.entity_id && sa?.acs_url && sa?.idp?.sso_url && sa?.idp?.certificate
+    ? {
+        entityId: String(sa.entity_id),
+        acsUrl: String(sa.acs_url),
+        idpSsoUrl: String(sa.idp.sso_url),
+        idpEntityId: sa.idp.entity_id ? String(sa.idp.entity_id) : String(sa.idp.sso_url),
+        certificate: secret(sa.idp.certificate) ?? "",
+        roleAttribute: String(sa.role_attribute ?? "groups"),
+        roleMap: Object.fromEntries(Object.entries<any>(sa.role_map ?? {}).filter(([_, r]) => roles.includes(r)).map(([k, r]) => [k, r])) as Record<string, "viewer" | "approver" | "admin">,
+      }
+    : undefined;
+  return { tokens, oidc, scim, saml, sessionSecret: secret(raw.auth?.session_secret) || crypto.randomUUID() };
 }
 
 /** notify.ntfy: { url, topic, token: env:… (protected topics), click } — the mobile-approval push. */
@@ -308,8 +487,8 @@ function memoryIndex(m: any): { index?: MemoryConfig["index"] } {
 
 function parseDuration(s: string | number): number {
   if (typeof s === "number") return s;
-  const m = /^(\d+)\s*(s|m|h)?$/.exec(String(s).trim());
+  const m = /^(\d+)\s*(ms|s|m|h)?$/.exec(String(s).trim());
   if (!m) return 2700;
   const n = Number(m[1]);
-  return m[2] === "h" ? n * 3600 : m[2] === "m" ? n * 60 : n;
+  return m[2] === "h" ? n * 3600 : m[2] === "m" ? n * 60 : m[2] === "ms" ? n / 1000 : n;
 }
