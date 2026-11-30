@@ -105,8 +105,9 @@ describe("config and lint", () => {
     const c = loadConfig(join(import.meta.dir, "..", "factory.example.yaml"));
     expect(c.name).toBe("my-startup");
     expect(c.g2AutoBelow).toBe(30);
-    expect(c.roles.builder!.harness).toBe("claude-code");
-    expect(c.roles.tester!.harness).toBe("codex");
+    expect(c.roles.builder!.harness).toBe("ledger");
+    expect(c.roles.builder!.candidates).toEqual(["claude-code", "gemini-cli", "opencode:ollama/qwen3-coder"]);
+    expect(c.roles.tester!.harness).toBe("codex-acp");
     expect(c.reactions.length).toBeGreaterThan(0);
     expect(lintConfig(c).filter((f) => f.level === "error")).toEqual([]);
   });

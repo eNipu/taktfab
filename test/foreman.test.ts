@@ -27,7 +27,7 @@ describe("foreman: the full loop", () => {
     const s = await foreman.run(id);
 
     expect(s.status).toBe("done");
-    expect(Object.keys(s.done)).toEqual(["kit", "bay", "seal", "build", "gate", "merge"]);
+    expect(Object.keys(s.done)).toEqual(["kit", "bay", "seal", "build", "scan", "gate", "merge"]);
     expect(s.done.kit.spine).toEqual(["AGENTS.md", "src/AGENTS.md"]);
     expect(s.done.seal.files).toEqual(["tests/add.test.js"]);
     expect(s.done.build.attempts).toBe(1);

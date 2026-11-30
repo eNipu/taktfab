@@ -8,14 +8,19 @@ factory:
   name: my-startup
   commercial: false          # true => subscription harness mode disabled; API keys / enterprise plans only
   timezone: Europe/Berlin
+  # airgapped: true          # M4 "Harden": no public host anywhere in the config (PY026 errors), every bay
+                             # forced to network: none, and routing is implicitly local-only
+# policy_packs: [soc2, iso27001, hipaa]   # M4 "Harden": compliance lint bundles; every `tfab lint` and `tfab task`
+                             # enforces them (also ad hoc: tfab lint --pack soc2)
 
 state:
-  store: sqlite://./.taktfab/ledger.db     # team: postgres://...
+  store: sqlite://./.taktfab/ledger.db     # swarm (M3): postgres://user:pass@host:5432/db — shared ledger, no dependency (wire client in src/pg.ts)
 queue:
-  driver: inproc                            # swarm: nats://nats:4222
+  driver: inproc                            # swarm: nats://nats:4222 — then run `tfab worker` on each host and `tfab task --enqueue`
 
 runtime:
-  driver: apple-container                   # docker-sandbox | microsandbox | firecracker | gvisor | kata | e2b
+  driver: apple-container                   # or smolvm (a microVM per bay), kata (Firecracker microVM per bay, no network), docker, local
+  # kata: runtime.image must be a rootfs DIRECTORY (docker export <img> | tar -x -C ./rootfs), not an image name
   defaults:
     cpu: 2
     memory: 2Gi
@@ -28,7 +33,16 @@ runtime:
     min_package_age_days: 7                 # anti-slopsquatting
   max_parallel_bays: 3
 
+  agents:
+    in_bay: false                           # true: each agent CLI runs in its own container, not on this machine
+    image: taktfab/agents:local             # docker build -f docker/agents.Dockerfile -t taktfab/agents:local .
+    network: bridge                         # agents must reach their vendor; the test container stays offline
+    mounts: []                              # credentials you signed in to, e.g. "~/.codex:/root/.codex"
+    allow_hosts: []                         # smolvm only: the hosts agents may reach, e.g. [api.anthropic.com]; empty: any
+
 # ---------- Switchboard ----------
+# `tfab router serve` proxies OpenAI-compatible calls through these upstreams
+# (local first, then named providers), recording every call in the ledger.
 providers:
   token_router:
     engine: litellm                         # or bifrost
@@ -40,7 +54,7 @@ providers:
   local:
     - name: local-coder
       endpoint: http://localhost:11434/v1   # Ollama / LM Studio / MLX / vLLM
-      models: [qwen3-coder, gpt-oss-20b]
+      models: [qwen3-coder, gpt-oss-20b, gemma4:26b]   # the Commentator uses the first one the server has
   harnesses:
     - id: claude-code
       transport: acp
@@ -64,7 +78,14 @@ routing:
   order_of_spend: [subscription, local, api]  # quota arbitrage
   rules:
     - diversity: { roles: [builder, tester], require: different_model_family }
-    - residency: { repos: ["internal/*"], only: [local] }
+    - residency: { repos: ["internal/*"], only: [local] }   # matched against the folder, its path, or origin's owner/name
+
+data:
+  labels:                                   # files a run can see taint it; the policy limits who may run
+    "customers/**": pii
+    "**/.env*": secret
+  policy:
+    secret: { only: [local] }               # pii is local-only through the run.read reaction below
   shadow:
     enabled: true                           # champion/challenger on Replay Bench
     replay_last_n: 30
@@ -74,6 +95,11 @@ budgets:
   per_day_usd: 25
   on_exceed: gate                           # gate | stop | downgrade
 
+quotas:                                     # subscription windows; limits are learned from observed usage limits
+  claude:  { window: 5h }                   # add `tokens: N` or `runs: N` to set a limit yourself
+  chatgpt: { window: 5h }                   # codex and codex-acp share this pool
+  gemini:  { window: 24h }
+
 # ---------- Team ----------
 roles:
   architect:
@@ -81,13 +107,13 @@ roles:
     tools: [repo.read, web.search, diagram, memory.org, memory.project]
     autonomy: L0
   builder:
-    harness: claude-code                    # M0: fixed harness; M1: the ledger chooses
+    harness: ledger                         # the Fitness Ledger router picks one of the candidates per task
+    candidates: [claude-code, gemini-cli, "opencode:ollama/qwen3-coder"]   # "harness@model" pins a model, e.g. claude-code@sonnet
     replicas: 2
-    models: { prefer: [ledger] }            # let the Fitness Ledger choose
     tools: [bay.full, mirror, router]
     autonomy: L2
   tester:
-    harness: codex                          # different model family from the builder (PY010)
+    harness: codex-acp                      # different model family from the builder (PY010)
     models: { prefer: [ledger] }
     tools: [bay.full, playwright, coverage, mutation]
     seals_acceptance_tests: true
@@ -120,26 +146,153 @@ roles:
 
 # ---------- Memory ----------
 memory:
-  source_of_truth: git://./memory           # markdown + index, reviewable
-  indexes:
-    project: cognee
-    agent: mem0
+  source_of_truth: git://./memory           # its own git repo: one Markdown file per memory
+  budget_tokens: 1200                       # memories per agent prompt, by relevance × recency × trust
+  index:                                    # Cognee searches the memories by meaning; git stays the source of truth
+    kind: cognee                            # cognee | mem0; without an index, keywords (BM25)
+    url: http://127.0.0.1:8000              # uvicorn cognee.api.client:app --port 8000
+    # api_key: env:COGNEE_API_KEY           # or user + password: env:COGNEE_PASSWORD; none for a single-user server
   provenance: required
-  untrusted_writes: review
+  untrusted_writes: review                  # model-written memories become memory PRs (tfab memory pending)
+
+# ---------- MCP gateway ----------
+# `tfab mcp serve` exposes Taktfab itself as an MCP server on stdio (M3: Superplane
+# integration — Superplane's canvas drives tasks, gates incl. G4, growth, audit).
+mcp:
+  servers: {}                               # agents in a bay see only these, through Taktfab's gateway. For example:
+  # postgres:
+  #   command: npx
+  #   args: ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/dev"]
+  #   roles: [builder]
+  #   tools: [query]                        # expose only these tools
+  #   pin: "sha256:…"                       # from `tfab mcp scan`; a changed tool list is refused
+
+# ---------- Runtime guards ----------
+guards:
+  tools:                                    # checked on every permission request an agent makes; first match wins
+    - { role: builder, kind: execute, command: "bun test*", decision: allow }
+    - { kind: edit, path: "migrations/**", decision: deny }
 
 # ---------- Gates ----------
 gates:                                      # Jidoka: stop the line, call a human
   G1_design:   { when: "role == architect", approve: human }
   G2_merge:    { when: "risk < 30", approve: auto, else: human }
   G3_prod:     { approve: human, canary: 5%, auto_rollback: slo_burn }
+                  # M4: the deploy step after merge uses G3. approve: human (default), or
+                  # auto_below_risk: 20 to auto-deploy prod below risk 20. Staging deploys are L3: automatic.
   G4_external: { approve: human, always: true }
   G_sec:       { when: "severity >= high", approve: human }
   channels: [web, mobile_push, slack, telegram]
+
+# ---------- Ops (M4 "Operate", W8) ----------
+# After merge, a run with --env staging|prod gets a deploy step to ops.targets.<env>.
+# Staging deploys automatically (L3); prod waits at G3. Canary stages with an SLO
+# watch between them; a burn rolls back automatically (ops.rollback) and fails the run.
+ops:
+  targets:
+    staging:
+      adapter: webhook                  # kamal | fly | railway | coolify | webhook
+      url: http://127.0.0.1:9000/deploy-hook
+      health_url: http://127.0.0.1:9000/health      # canary watch: must answer 2xx
+      # error_rate_url: …               # optional JSON {"error_rate": 0.003}; burn above max_error_rate
+      max_error_rate: 0.01
+    prod:
+      adapter: kamal
+      destination: production
+      # app: myapp · args: [--skip-push] · env: { KAMAL_REGISTRY_PASSWORD: env:KAMAL_REGISTRY_PASSWORD }
+      # coolify: { adapter: coolify, url: https://coolify.example.com, api_key: env:COOLIFY_API_KEY, uuid: <app-uuid> }
+      # fly:     { adapter: fly, app: myapp }   ·  railway: { adapter: railway, service: web }
+  canary: { stages: [5, 25, 100], watch: 60s, interval: 5s, max_failures: 2 }
+  runbooks:                               # the ONLY way anything writes to prod (8.3); `tfab ops run <name>`
+    restart:                              # on prod waits at G3, on staging runs immediately
+      target: prod
+      command: kamal app restart --destination {{target}}
+      description: restart the web app on prod
+      on: [timeout, 5xx, "connection refused"]   # `tfab incident` proposes this when these appear
+    rollback:
+      target: prod
+      command: kamal rollback --destination {{target}}
+      on: [rollback, "slo burn", regression]
+
+# ---------- Audit export (M4 "Harden", W10) ----------
+audit:
+  out: audit                              # tfab audit export writes events-*.jsonl + manifest-*.json here
+  # signing_key: env:TFAB_AUDIT_KEY        # HMAC-SHA-256 manifest signature; tfab audit verify checks it
+  # Exports chain (manifest.prev_head), so a missing or edited export is detectable.
+
+# ---------- Cockpit auth (M3 "Scales": RBAC; OIDC/SSO arrives with team/swarm mode) ----------
+auth:
+  tokens:                                  # empty = open on 127.0.0.1 (dev default); set tokens and every API route needs Bearer auth
+    phone: { token: env:TFAB_TOKEN_PHONE, role: approver }   # approve gates from your phone: open the cockpit with #token=…
+    ci:    { token: env:TFAB_TOKEN_CI,    role: viewer }     # read-only dashboards
+    # roles: viewer (read) < approver (gates, andon, memory) < admin
+  # session_secret: env:TFAB_SESSION_SECRET   # HMAC key for the SSO session cookie; random per boot if unset
+  oidc:                                    # M3: SSO — /login redirects here, /callback maps claims to roles (Keycloak/Zitadel/…)
+    issuer: https://sso.example.com/realms/taktfab
+    client_id: taktfab
+    # client_secret: env:TFAB_OIDC_SECRET  # public client + PKCE works without it
+    redirect_uri: http://127.0.0.1:7070/callback
+    role_claim: groups
+    role_map: { taktfab-admin: admin, taktfab-approver: approver }   # unmatched → viewer
+  # scim:                                  # M4: SCIM 2.0 provisioning at /scim/v2 (Users, Groups), bearer below
+  #   bearer_token: env:SCIM_BEARER_TOKEN
+  #   issue_tokens: true                   # return a personal cockpit bearer token once, on user create
+  #   role_claim: groups
+  #   role_map: { taktfab-admin: admin, taktfab-approver: approver }
+  # saml:                                  # M4: SAML 2.0 SP at /saml/metadata · /saml/login · /saml/acs
+  #   entity_id: https://cockpit.example.com
+  #   acs_url: https://cockpit.example.com/saml/acs
+  #   idp:
+  #     sso_url: https://idp.example.com/sso
+  #     entity_id: https://idp.example.com
+  #     certificate: env:IDP_CERT_PEM      # PEM; responses are verified with it (RS256)
+  #   role_attribute: groups
+  #   role_map: { taktfab-admin: admin }
+
+# ---------- Growth Line (M3) ----------
+# The "Growth Line" plugin (D9): feature.shipped → launch-kit draft; outbound
+# sends wait at G4. Enabled automatically when gates.G4_external is declared.
+growth:
+  enabled: true
+  channels: [social, email]
+  postiz:                                  # scheduling backend; Taktfab only ever creates drafts here (type: "draft"), publishing is the G4 gate + a human in the Postiz UI
+    url: http://127.0.0.1:3000
+    # api_key: env:POSTIZ_API_KEY
+    integrations: { social: "your-integration-id" }   # channel → Postiz integration id (Settings → Developers)
+  rate_limits: { per_hour: 5, per_day: 20 }          # 9.5: publish requests per rolling window; over the limit, nothing is even queued at G4
+  brand_voice:                                       # 9.5: hard floor before G4 — off-brand/spammy text is refused, never queued
+    banned: ["guaranteed", "!!!", "crypto", "100% free"]   # regex or plain term, case-insensitive
+    min_chars: 10
+    max_chars: 4000
+  landing:                               # 9.3: `tfab landing` renders the static site from README/docs + launch-kit drafts
+    out: site
+    # base_url: https://yourproduct.com
+  posthog:                               # 9.3: A/B flags for the landing page (decide/v3); without it, a stable hash picks the variant
+    host: https://us.i.posthog.com
+    key: env:POSTHOG_PROJECT_KEY
+  eval:                                  # 9.5: rubric eval of drafts/outbound copy, recorded as growth.eval for the human at G4
+    min_score: 0.7
+    # endpoint: http://127.0.0.1:11434     # local OpenAI-compatible (Ollama/vLLM/LiteLLM); without it, a heuristic scores
+    # model: qwen3-coder
+  twenty:                                  # 9.4: feedback → CRM task; shipped issue → follow-up drafts to the requesters (still G4-gated)
+    url: https://api.twenty.com/rest      # self-hosted: https://{your-domain}/rest
+    # api_key: env:TWENTY_API_KEY
+
+# ---------- Notifications (mobile approvals) ----------
+# Every gate.opened (G2, G4, budgets, security) pushes to the ntfy topic; the
+# Click URL opens the cockpit, where approve/reject is one tap on a phone.
+notify:
+  ntfy:
+    url: https://ntfy.sh
+    topic: taktfab-approvals-CHANGEME
+    # token: env:NTFY_TOKEN                # required for protected topics
+    click: http://127.0.0.1:7070          # cockpit URL; use Tailscale/serveo to reach it from a phone
 
 # ---------- Patch Pilot ----------
 patch_pilot:
   feeds: [osv, ghsa, nvd, cisa_kev]
   poll: 15m
+  min_severity: critical              # `tfab patch` turns findings at or above this into runs that act at G2, then notify
   auto_approve: { kev: true, reachable: true, max_risk: 40 }
   base_images: wolfi
   emergency:                          # human ON the loop: act first, notify immediately, one-tap undo

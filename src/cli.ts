@@ -3,30 +3,98 @@
 import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { driverAvailable } from "./bay";
-import { type Config, type Driver, loadConfig } from "./config";
+import type { ArmBench } from "./bench";
+import { type Config, DRIVERS, type Driver, loadConfig } from "./config";
+import { fitnessRows, observeOutcomes, summarize } from "./fitness";
 import { Foreman, type RunState } from "./foreman";
+import { GrowthLine } from "./growth";
 import { makeHarness } from "./harness";
+import { Notifier } from "./notify";
+import { postizSend } from "./postiz";
+import { twentyCrm } from "./twenty";
 import { Ledger } from "./ledger";
 import { lintConfig } from "./lint";
 import { sh } from "./proc";
+import { Commentator, findLocalModel, statusLine } from "./commentator";
+import { type Memory, projectKey, type Scope } from "./memory";
+import { dataFlow } from "./flow";
+import { admit } from "./mcp-gateway";
+import { openQueue } from "./queue";
+import { quotaStatus } from "./quota";
+import { makeScanner, SCANNERS } from "./security";
 import { serve } from "./server";
 
-const HELP = `tfab — your AI team, on takt (M0)
+const HELP = `tfab — your AI team, on takt (M4)
 
 Usage:
   tfab init                         write factory.yaml and .taktfab/ here
   tfab doctor                       check sandboxes, harnesses and local models
   tfab lint                         Poka-yoke lint of factory.yaml
   tfab task "<goal>" --test "<cmd>" --tests <dir> [--repo .] [--scope a,b]
-            [--tester codex] [--builder claude-code] [--env dev|staging|prod]
+            [--tester codex] [--builder claude-code] [--env dev|staging|prod] [--enqueue]
                                     plan → seal tests → build → verify → gate → merge
+                                    --enqueue: publish the run to the queue for a worker (swarm mode)
+  tfab worker [--subject taktfab.runs]
+                                    swarm mode: pull runs from the queue (queue.driver: nats://…) and run them
   tfab status [run]                 runs and open gates
   tfab approve <gate> | reject <gate> [reason]
   tfab andon [run] | resume [run]   stop / resume one run or the whole line
-  tfab ledger [--run r] [--verify]  the hash-chained event ledger
-  tfab up [--port 7070]             live cockpit on http://127.0.0.1:7070
+  tfab ledger [--run r] [--verify] [--jsonl]   the hash-chained event ledger (--jsonl exports it)
+  tfab fitness [--observe] [--json] which agent wins which kind of task;
+                                    --observe first checks git for reverts and human edits
+  tfab quota                        subscription windows: used, learned limit, resets
+  tfab flow [--days 30] [--json]    where your data went: sources → agents → destinations
+  tfab mcp scan                     admission scan of mcp.servers: tool poisoning, pins
+  tfab mcp serve                    MCP server on stdio — Superplane (or any MCP client) drives
+                                    tasks, gates (incl. G4 approve/reject), growth, audit (M3)
+  tfab memory [list|search <q>]     what the factory remembers
+  tfab memory add "<text>" [--scope project|agent|org] [--role builder] [--repo .]
+  tfab memory pending | accept <id> | reject <id>     memory PRs
+  tfab memory forget <id> [reason]
+  tfab memory reindex               rebuild the memory index (Mem0) from the git repo
+  tfab up [--port 7070]             live cockpit on http://127.0.0.1:7070 (Gemba floor at /)
+  tfab bench [--last N] [--against arm] [--json]
+                                    replay bench: the last N merged runs as eval cases;
+                                    --against replays them with a challenger and promotes it if it wins
+  tfab replay <run>                 Flight Recorder: the same task as a fresh run
+  tfab fork <run> [--from step]     fork a run at a step (default seal) and continue, e.g. another agent
+  tfab takeover <run>               stop the line on a run and keep its bay for yourself
+  tfab kaizen [--apply] [--days 30] [--json]
+                                    the night shift: dedupe, decay and contradict memories,
+                                    distil recurring patterns into skill PRs (--apply writes them)
+  tfab patch [--from run] [--repo .] [--test cmd --tests dir] [--dry]
+                                    Patch Pilot: critical CVEs from the latest scans become runs that
+                                    act at G2 and notify (patchpilot.acted), undo with git revert
+  tfab graph [--repo .] [--no-traces]
+                                    build the Cognee project graph (repo docs + run traces)
+  tfab growth [list] [--json]       Growth Line (M3): launch-kit drafts + the outbound queue
+  tfab growth publish <run> [--channel social]
+                                    request to publish a draft's post — opens a G4 gate;
+                                    nothing sends until a human approves it
+  tfab landing [--repo .] [--base URL] [--json]
+                                    9.3: generate the static landing page (SEO meta, JSON-LD,
+                                    sitemap) from docs + launch kits; A/B headline via PostHog
+  tfab router serve [--port 7171]   the token router as an OpenAI-compatible proxy on loopback
+  tfab ops targets                  deploy targets and whether their adapter is available
+  tfab ops run <runbook> [--target prod]
+                                    run a named runbook (the only prod writes, W8 8.3);
+                                    on prod it waits at G3, on staging it runs at once
+  tfab ops deploy <staging|prod> [--revision sha]
+                                    deploy a revision with the canary + SLO watch (G3 on prod)
+  tfab ops metrics [--days 30] [--json]
+                                    DORA from the ledger: deploys/wk, lead time p50, CFR, MTTR
+  tfab incident [--since 24] [--json] [--act]
+                                    read-only triage of recent failures; --act opens a G3-gated
+                                    ops run with the proposed runbook
+  tfab audit export [--out dir] [--json]
+                                    hash-chained event bundle + manifest (signed when audit.signing_key
+                                    is set); chains to the previous export via prev_head
+  tfab audit verify <dir> [--json]  recompute the chain + manifest signature
+  tfab lint [--pack soc2,iso27001,hipaa]
+                                    Poka-yoke lint of factory.yaml + compliance policy packs
+                                    (policy_packs in factory.yaml are always linted)
 
-Global flags: --config <factory.yaml> --driver local|docker|apple-container`;
+Global flags: --config <factory.yaml> --driver local|docker|apple-container|smolvm|kata`;
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -48,12 +116,20 @@ const C = {
   sig: (s: string) => `\x1b[38;5;166m${s}\x1b[0m`,
 };
 
-function open(flags: Record<string, string | true>): { cfg: Config; ledger: Ledger; foreman: Foreman } {
+async function open(flags: Record<string, string | true>, withCommentator = false) {
   const cfg = loadConfig(typeof flags.config === "string" ? flags.config : "factory.yaml");
   if (typeof flags.driver === "string") cfg.driver = flags.driver as Driver;
-  const ledger = new Ledger(cfg.ledgerPath);
-  return { cfg, ledger, foreman: new Foreman(ledger, cfg) };
+  const ledger = await Ledger.open(cfg.storeUrl);
+  const commentator = new Commentator(withCommentator ? (await findLocalModel(cfg)).model : undefined);
+  const foreman = new Foreman(ledger, cfg, { commentator });
+  const growth = cfg.growth.enabled
+    ? new GrowthLine(ledger, cfg, { send: cfg.growth.postizUrl ? postizSend(cfg) : undefined, crm: cfg.growth.twentyUrl ? twentyCrm(cfg) : undefined })
+    : null;
+  const notify = cfg.notify.ntfy ? new Notifier(ledger, cfg) : null;
+  return { cfg, ledger, commentator, foreman, growth, notify };
 }
+
+const memLine = (m: Memory) => `${C.bold(m.id)} ${C.dim(`${m.scope}${m.role ? `:${m.role}` : ""}${m.project ? `:${m.project}` : ""} · ${m.trust} · ${m.provenance.by}${m.provenance.run ? ` · ${m.provenance.run}` : ""}`)}\n  ${m.text.replace(/\s+/g, " ")}`;
 
 function printRun(r: RunState) {
   const color = r.status === "done" ? C.bold : r.status === "running" ? (s: string) => s : C.sig;
@@ -68,15 +144,25 @@ function printRun(r: RunState) {
   }
 }
 
+function printBench(table: ArmBench[]) {
+  if (!table.length) return console.log(C.dim("no bench results yet — tfab bench --against <arm> to replay the cases"));
+  console.log(C.bold(`${"arm".padEnd(32)} ${"n".padStart(3)} ${"pass".padStart(6)} ${"$ mean".padStart(8)} ${"s mean".padStart(7)}`));
+  for (const a of table) {
+    console.log(`${a.arm.padEnd(32)} ${String(a.n).padStart(3)} ${(a.passRate * 100).toFixed(0) + "%".padStart(6)} ${("$" + a.meanCostUsd.toFixed(2)).padStart(8)} ${(Math.round(a.meanMs / 1000) + "s").padStart(7)}${a === table[0] ? C.bold("  ★ champion") : ""}`);
+  }
+}
+
 function narrate(ledger: Ledger, run: () => string | undefined) {
   return ledger.subscribe((e) => {
     if (e.run !== run() && e.run !== "*") return;
     const d = e.data;
     const line: Record<string, string> = {
       "step.started": `→ ${d.step}`,
+      "route.chosen": `  router: ${d.role} → ${d.arm} ${C.dim(`(${d.reason})`)}`,
       "seal.created": `  sealed ${d.files?.length} test file(s) · ${String(d.seal).slice(0, 10)}…`,
       "harness.result": `  ${d.role} (${d.harness}) attempt ${d.attempt}: ${d.ok ? "ok" : "error"} · $${Number(d.costUsd ?? 0).toFixed(2)} · ${Math.round(d.ms / 1000)}s`,
       "verify.result": `  verify attempt ${d.attempt}: ${d.passed ? "PASS" : "fail"} (${d.ms} ms)`,
+      "scan.result": d.skipped ? C.dim(`  ${d.scanner}: ${d.skipped}`) : d.error ? C.sig(`  ${d.scanner}: ${d.error}`) : `  ${d.scanner}: ${d.findings?.length ?? 0} finding(s)${d.note ? C.dim(` · ${d.note}`) : ""}`,
       "seal.broken": C.sig(`  ✗ seal broken: ${d.files?.join(", ")}`),
       "gate.opened": C.sig(`  ⏸ ${d.kind} gate: ${d.title}`),
       "gate.approved": `  ✓ gate approved by ${d.by}`,
@@ -84,6 +170,36 @@ function narrate(ledger: Ledger, run: () => string | undefined) {
       "poka.violation": C.sig(`  ✗ ${d.id}: ${d.harness} wrote outside its bay: ${(d.files ?? []).join(", ")}`),
       "run.failed": C.sig(`✗ failed at ${d.step}: ${d.error}`),
       "run.done": C.bold(`✓ done`),
+      "quota.limited": C.sig(`  ⏸ ${d.pool} usage limit${d.resetsAt ? `, resets ${new Date(d.resetsAt).toLocaleTimeString()}` : ""}`),
+      "bench.result": `  bench ${d.case} → ${d.arm}: ${d.passed ? "PASS" : "fail"} · $${Number(d.costUsd ?? 0).toFixed(2)}`,
+      "bench.promoted": C.sig(`  ★ ${d.arm} promoted on the replay bench (pass ${Math.round(d.passRate * 100)}%)`),
+      "patchpilot.acted": C.sig(`  ⚠ patch pilot acted: ${d.vuln} in ${d.package} (risk ${d.risk}) — undo: ${d.undo}`),
+      "run.replayed": `  replayed from ${d.from}`,
+      "run.forked": `  forked from ${d.from} (copied: ${(d.copied ?? []).join(", ")})`,
+      "run.taken_over": C.sig(`  taken over by ${d.by} — the bay is kept for you`),
+      "feature.shipped": `  ★ shipped: ${d.goal} (${String(d.commit ?? "").slice(0, 10)})`,
+      "growth.drafted": C.bold(`  ★ launch kit drafted (changelog + docs + post) — tfab growth`),
+      "outbound.requested": C.sig(`  ⏸ outbound to ${d.channel}: ${d.title} — waiting at G4`),
+      "outbound.sent": `  ✓ published to ${d.channel} (approved by ${d.by})`,
+      "outbound.rejected": C.sig(`  ✗ outbound rejected: ${d.reason ?? ""}`),
+      "outbound.failed": C.sig(`  ✗ outbound to ${d.channel} failed: ${d.error}`),
+      "outbound.ratelimited": C.sig(`  ⏸ rate limit: ${d.lastHour}/${d.perHour} this hour, ${d.lastDay}/${d.perDay} today — ${d.title ?? d.channel} not queued`),
+      "outbound.offbrand": C.sig(`  ✗ off-brand refused (never queued): ${(d.violations ?? []).join("; ")}`),
+      "crm.linked": `  CRM task created for feedback from ${d.feedback?.user ?? "a user"}${d.feedback?.issue ? ` (${d.feedback.issue})` : ""}`,
+      "crm.skipped": C.dim(`  feedback not linked to CRM: ${d.reason}`),
+      "crm.failed": C.sig(`  ✗ CRM link failed: ${d.error}`),
+      "growth.followup": C.sig(`  ✉ follow-up drafted for ${d.to} (${d.issue}) — waiting at G4`),
+      "growth.eval": `${d.pass ? "✓" : C.sig("✗")} brand-voice eval ${d.target}: score ${Number(d.score).toFixed(2)}${d.notes?.length ? C.dim(` (${d.notes.join("; ")})`) : ""} — shown at the gate`,
+      "notify.sent": C.dim(`  📱 pushed gate ${d.gate} to ${d.channel}`),
+      "notify.failed": C.sig(`  ✗ push failed: ${d.error ?? d.status}`),
+      "ops.deploy_started": `  ⇢ deploy to ${d.env} via ${d.adapter} · ${String(d.revision ?? "").slice(0, 10)}`,
+      "ops.deployed": C.bold(`  ✓ deployed to ${d.env} (${(d.stages ?? []).join("→")}%) · ${Math.round((d.ms ?? 0) / 1000)}s`),
+      "ops.rollback": C.sig(`  ⚠ auto-rollback on ${d.env}: ${d.detail}`),
+      "ops.deploy_failed": C.sig(`  ✗ deploy to ${d.env} failed: ${d.detail}`),
+      "ops.runbook": `  ⚙ runbook "${d.action}" on ${d.target}: exit ${d.code}`,
+      "run.tainted": C.dim(`  labels: ${(d.labels ?? []).join(", ") || "none"}${(d.rules ?? []).length ? " · " + d.rules.join("; ") : ""}`),
+      "memory.recalled": C.dim(`  memory: ${d.ids?.length} for the ${d.role} (${d.tokens} tokens)`),
+      "memory.written": d.duplicateOf ? C.dim(`  memory: already known (${d.duplicateOf})`) : `  memory: ${d.pending ? `memory PR ${d.id} (${d.why}) · tfab memory accept ${d.id}` : `remembered ${d.id}`} ${C.dim(`(${d.scope}, ${d.trust})`)}`,
     };
     if (line[e.type]) console.log(line[e.type]);
   });
@@ -100,7 +216,7 @@ async function main() {
     else {
       const example = join(import.meta.dir, "..", "factory.example.yaml");
       writeFileSync(target, existsSync(example) ? readFileSync(example, "utf8").replace("driver: apple-container", "driver: local") : "factory:\n  name: my-factory\nruntime:\n  driver: local\n");
-      console.log(`wrote ${target} (runtime.driver: local, switch to docker or apple-container for isolation)`);
+      console.log(`wrote ${target} (runtime.driver: local, switch to smolvm, docker or apple-container for isolation)`);
     }
     if (existsSync(".git")) {
       const gi = existsSync(".gitignore") ? readFileSync(".gitignore", "utf8") : "";
@@ -110,14 +226,14 @@ async function main() {
   }
 
   if (cmd === "doctor") {
-    const { cfg } = open(flags);
+    const { cfg } = await open(flags);
     console.log(C.bold("Sandboxes"));
-    for (const d of ["local", "docker", "apple-container"] as Driver[]) {
+    for (const d of DRIVERS) {
       const a = await driverAvailable(d);
       console.log(`  ${a.ok ? "✓" : "○"} ${d.padEnd(16)} ${C.dim(a.detail)}${d === cfg.driver ? C.bold("  ← configured") : ""}`);
     }
     console.log(C.bold("Harnesses"));
-    for (const h of ["claude-code", "codex", "opencode"]) {
+    for (const h of ["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli", "opencode"]) {
       const ok = await makeHarness(h).available();
       console.log(`  ${ok ? "✓" : "○"} ${h}`);
     }
@@ -127,6 +243,14 @@ async function main() {
       const j: any = await r.json();
       console.log(`  ✓ ollama · ${(j.models ?? []).map((m: any) => m.name).join(", ") || "no models pulled"}`);
     } catch { console.log(`  ○ ollama ${C.dim("not running (ollama serve)")}`); }
+    const lm = await findLocalModel(cfg);
+    console.log(`${C.bold("Commentator")}\n  ${lm.model ? "✓" : "○"} ${lm.why}${lm.model ? "" : C.dim("  (status lines and lessons fall back to plain templates)")}`);
+    console.log(`${C.bold("Memory")}\n  ${cfg.memory.enabled ? "✓" : "○"} ${cfg.memory.enabled ? cfg.memory.dir : "off (memory.enabled: false)"}`);
+    console.log(C.bold("Security scanners"));
+    for (const id of SCANNERS) {
+      const ok = await makeScanner(id).available();
+      console.log(`  ${ok ? "✓" : "○"} ${id.padEnd(16)}${cfg.security.scanners.includes(id) ? "" : C.dim("  (not enabled)")}`);
+    }
     const git = await sh(["git", "--version"]);
     console.log(C.bold("Tools"));
     console.log(`  ${git.code === 0 ? "✓" : "○"} ${git.stdout.trim() || "git missing"}`);
@@ -135,15 +259,60 @@ async function main() {
   }
 
   if (cmd === "lint") {
-    const { cfg } = open(flags);
-    const f = lintConfig(cfg);
+    const { cfg } = await open(flags);
+    const packs = typeof flags.pack === "string" ? flags.pack.split(",").map((s) => s.trim()).filter(Boolean) : [];
+    const f = lintConfig(cfg, packs);
+    if (packs.length) console.log(C.dim(`policy packs: ${[...new Set([...cfg.policyPacks, ...packs])].join(", ")}`));
     if (!f.length) return console.log("Poka-yoke: no findings.");
     for (const x of f) console.log(`${x.level === "error" ? C.sig("error") : "warn "} ${x.id}  ${x.message}`);
     if (f.some((x) => x.level === "error")) process.exitCode = 1;
     return;
   }
 
-  const { cfg, ledger, foreman } = open(flags);
+  const { cfg, ledger, foreman, commentator, growth } = await open(flags, ["task", "approve", "reject", "resume", "up", "status", "kaizen", "replay", "fork", "patch"].includes(cmd));
+
+  if (cmd === "memory") {
+    const cortex = foreman.cortex;
+    if (!cortex) { console.error("memory is off (memory.enabled: false)"); process.exit(1); }
+    const sub = pos[1] ?? "list";
+    if (sub === "list") {
+      const all = cortex.all().sort((a, b) => b.created.localeCompare(a.created));
+      if (!all.length) console.log(`No memories yet in ${cortex.cfg.dir}.`);
+      for (const m of all) console.log(memLine(m));
+      const p = await cortex.pending();
+      if (p.length) console.log(C.sig(`\n${p.length} memory PR${p.length === 1 ? "" : "s"} waiting: tfab memory pending`));
+      return;
+    }
+    if (sub === "search") {
+      const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+      const r = cortex.recall({ query: pos.slice(2).join(" "), project: await projectKey(repo), role: typeof flags.role === "string" ? flags.role : undefined, budgetTokens: 100_000 });
+      for (const m of r.memories) console.log(`${C.dim(m.score.toFixed(2))} ${memLine(m)}`);
+      return;
+    }
+    if (sub === "add") {
+      const text = pos.slice(2).join(" ");
+      const scope = (typeof flags.scope === "string" ? flags.scope : "project") as Scope;
+      if (!text || !["project", "agent", "org"].includes(scope)) { console.error('usage: tfab memory add "<text>" [--scope project|agent|org] [--role builder] [--repo .]'); process.exit(2); }
+      const role = typeof flags.role === "string" ? flags.role : undefined;
+      const project = scope === "project" ? await projectKey(resolve(typeof flags.repo === "string" ? flags.repo : ".")) : undefined;
+      const w = await cortex.remember({ scope, role, project, trust: "human", text, provenance: { by: "cli", evidence: [] } });
+      if (w.duplicateOf) return console.log(C.dim(`already known as ${w.duplicateOf}`));
+      if (w.pending) return console.log(C.sig(`memory PR ${w.id}: needs review (${w.why})`) + C.dim(` · tfab memory accept ${w.id}`));
+      return console.log(`remembered ${w.id} ${C.dim(`→ ${join(cortex.cfg.dir, w.path)}`)}`);
+    }
+    if (sub === "pending") {
+      const p = await cortex.pending();
+      if (!p.length) return console.log("No memory PRs waiting.");
+      for (const x of p) console.log(`${memLine(x.memory)}\n  ${C.sig(`needs review: ${x.why}`)} ${C.dim(`· tfab memory accept ${x.id} | reject ${x.id}`)}`);
+      return;
+    }
+    if (sub === "accept") return console.log(`accepted ${(await cortex.accept(pos[2] ?? "", "cli")).id}`);
+    if (sub === "reject") { await cortex.reject(pos[2] ?? ""); return console.log(`rejected ${pos[2]}`); }
+    if (sub === "reindex") return console.log(`reindexed ${await cortex.reindex()} memories into ${cortex.index!.name}`);
+    if (sub === "forget") return console.log(`forgot ${(await cortex.forget(pos[2] ?? "", pos.slice(3).join(" "))).id} ${C.dim("(git history keeps it)")}`);
+    console.error(`unknown memory command "${sub}"`);
+    process.exit(2);
+  }
 
   if (cmd === "task") {
     const goal = pos.slice(1).join(" ");
@@ -164,6 +333,13 @@ async function main() {
       builder: typeof flags.builder === "string" ? flags.builder : undefined,
     });
     console.log(C.bold(`run ${id}`) + C.dim(` · driver ${cfg.driver} · ledger ${cfg.ledgerPath}`));
+    if (flags.enqueue) {
+      const q = await openQueue(cfg);
+      await q.publish("taktfab.runs", { run: id });
+      await q.close();
+      console.log(C.sig(`⇢ enqueued on ${cfg.queue.driver}${cfg.queue.url ? " " + cfg.queue.url : ""} · a tfab worker will pick it up`));
+      return;
+    }
     const s = await foreman.run(id);
     stop();
     console.log();
@@ -172,17 +348,43 @@ async function main() {
     return;
   }
 
+  if (cmd === "worker") {
+    const subject = typeof flags.subject === "string" ? flags.subject : "taktfab.runs";
+    const q = await openQueue(cfg);
+    await q.subscribe(subject, "taktfab-workers", (m) => {
+      const id = m.data?.run;
+      if (!id || typeof id !== "string") return;
+      console.log(C.bold(`▶ pulled run ${id}`) + C.dim(` from ${subject}`));
+      foreman.run(id).then((s) => printRun(s)).catch((e) => console.error(C.sig(String(e?.message ?? e))));
+    });
+    console.log(C.bold("worker") + C.dim(` · queue ${cfg.queue.driver}${cfg.queue.url ? " " + cfg.queue.url : ""} · subject ${subject} · group taktfab-workers · pulling…`));
+    await new Promise(() => { /* serve until Ctrl-C */ });
+    return;
+  }
+
   if (cmd === "status") {
     const runs = pos[1] ? [foreman.state(pos[1])] : foreman.runs();
     if (!runs.length) return console.log("No runs yet.");
-    for (const r of runs) printRun(r);
+    for (const r of runs) {
+      printRun(r);
+      const evs = ledger.events(r.id);
+      // The model only for a run you asked about or one still in progress; the template for the rest.
+      console.log(C.dim(`  ${pos[1] || r.status === "running" || r.status === "waiting" ? await commentator.narrate(r, evs) : statusLine(r, evs)}`));
+    }
     return;
   }
 
   if (cmd === "approve" || cmd === "reject") {
     const gate = pos[1];
     if (!gate) { console.error(`usage: tfab ${cmd} <gate>`); process.exit(2); }
-    if (cmd === "reject") return printRun(foreman.reject(gate, "cli", pos.slice(2).join(" ")));
+    if (cmd === "reject") {
+      const run = foreman.openGates().find((g) => g.id === gate)?.run;
+      const stop = narrate(ledger, () => run);
+      const s = foreman.reject(gate, "cli", pos.slice(2).join(" "));
+      await foreman.settled(); // the rejection reason becomes a memory
+      stop();
+      return printRun(s);
+    }
     let run: string | undefined;
     const stop = narrate(ledger, () => run);
     run = foreman.openGates().find((g) => g.id === gate)?.run;
@@ -206,17 +408,339 @@ async function main() {
       if (!v.ok) process.exitCode = 1;
       return;
     }
-    for (const e of ledger.events(typeof flags.run === "string" ? flags.run : undefined)) {
+    const evs = ledger.events(typeof flags.run === "string" ? flags.run : undefined);
+    if (flags.jsonl) { for (const e of evs) console.log(JSON.stringify(e)); return; }
+    for (const e of evs) {
       console.log(`${C.dim(String(e.seq).padStart(4))} ${C.dim(e.ts.slice(11, 19))} ${e.run.padEnd(14)} ${e.type.padEnd(16)} ${C.dim(JSON.stringify(e.data).slice(0, 110))}`);
     }
     return;
   }
 
+  if (cmd === "mcp") {
+    if (pos[1] === "serve") {
+      // MCP server on stdio (BLUEPRINT §3: Superplane integration — drive Taktfab from any MCP client)
+      const { serveStdio } = await import("./mcp-server");
+      await serveStdio({ foreman, cfg, ledger, growth }, Bun.stdin.stream(), (s) => { Bun.write(Bun.stdout, s); });
+      return;
+    }
+    if (pos[1] !== "scan") { console.error("usage: tfab mcp scan | tfab mcp serve"); process.exit(2); }
+    if (!cfg.mcpServers.length) return console.log("No MCP servers configured (mcp.servers).");
+    for (const u of cfg.mcpServers) {
+      const r = await admit([u], cfg.baseDir);
+      const a = r.admitted[0];
+      if (a) {
+        const pin = r.unpinned[0]?.pin ?? u.pin;
+        console.log(`${C.bold(u.name)} ✓ ${a.tools.length} tool${a.tools.length === 1 ? "" : "s"} (${a.tools.map((t) => t.name).join(", ")}) · roles ${u.roles.join(", ") || C.sig("none")}`);
+        console.log(r.unpinned.length ? C.sig(`  not pinned: set mcp.servers.${u.name}.pin: "${pin}"`) : C.dim(`  pin matches (${pin})`));
+        a.client.close();
+      } else console.log(`${C.bold(u.name)} ${C.sig(`✗ ${r.refused[0]?.why}`)}`);
+    }
+    return;
+  }
+
+  if (cmd === "flow") {
+    const fl = dataFlow(ledger, Number(typeof flags.days === "string" ? flags.days : 30));
+    if (flags.json) return console.log(JSON.stringify(fl, null, 2));
+    if (!fl.calls) return console.log("No agent calls yet.");
+    const kb = (b: number) => (b >= 1024 ? `${(b / 1024).toFixed(1)} KB` : `${b} B`);
+    console.log(C.bold(`${fl.calls} agent calls since ${fl.since.slice(0, 10)}, ${kb(fl.totalBytes)} sent`));
+    for (const l of fl.links) {
+      const lab = l.labels.filter((x) => x !== "code");
+      console.log(`  ${l.from.padEnd(28)} → ${l.to.padEnd(44)} ${kb(l.bytes).padStart(9)}${l.tokens ? C.dim(` · ${l.tokens} tokens`) : ""}${lab.length ? C.sig(`  [${lab.join(", ")}]`) : ""}`);
+    }
+    return;
+  }
+
+  if (cmd === "quota") {
+    const qs = quotaStatus(ledger, cfg.quotas);
+    if (flags.json) return console.log(JSON.stringify(qs, null, 2));
+    if (!qs.length) return console.log("No agent runs yet.");
+    const t = (iso?: string) => (iso ? new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—");
+    console.log(C.bold(`${"pool".padEnd(9)} ${"kind".padEnd(13)} ${"window".padStart(6)} ${"runs".padStart(5)} ${"tokens".padStart(9)} ${"limit".padStart(9)} ${"left".padStart(5)}  resets`));
+    for (const q of qs) {
+      const lim = q.limit.tokens ? `${q.limit.tokens}${q.limit.learnedFrom ? "*" : ""}` : q.limit.runs ? `${q.limit.runs} runs` : "?";
+      const left = q.remaining === undefined ? "?" : `${Math.round(q.remaining * 100)}%`;
+      const state = q.limitedUntil ? C.sig(`limited until ${t(q.limitedUntil)}`) : q.source === "subscription" ? t(q.resetsAt) : C.dim("no window");
+      console.log(`${q.pool.padEnd(9)} ${q.source.padEnd(13)} ${(Math.round(q.windowMs / 3600_000) + "h").padStart(6)} ${String(q.used.runs).padStart(5)} ${String(q.used.tokens).padStart(9)} ${lim.padStart(9)} ${left.padStart(5)}  ${state}`);
+    }
+    if (qs.some((q) => q.limit.learnedFrom)) console.log(C.dim("\n* learned from the usage at observed limits; set quotas.<pool>.tokens to override"));
+    return;
+  }
+
+  if (cmd === "fitness") {
+    if (flags.observe) {
+      const seen = await observeOutcomes(ledger);
+      console.log(C.dim(`observed ${seen.length} new outcome${seen.length === 1 ? "" : "s"} from git`));
+    }
+    const rows = fitnessRows(ledger);
+    if (flags.json) return console.log(JSON.stringify(rows, null, 2));
+    const sum = summarize(rows);
+    if (!sum.length) return console.log("No agent runs yet.");
+    console.log(C.bold(`${"role".padEnd(8)} ${"bucket".padEnd(28)} ${"agent".padEnd(32)} ${"runs".padStart(4)} ${"reward".padStart(6)} ${"$/task".padStart(7)} ${"time".padStart(6)}`));
+    for (const a of sum) {
+      const pending = a.pending ? C.dim(` +${a.pending} pending`) : "";
+      console.log(`${a.role.padEnd(8)} ${a.bucket.padEnd(28)} ${a.arm.padEnd(32)} ${String(a.n).padStart(4)} ${(a.n ? a.meanReward.toFixed(2) : "—").padStart(6)} ${("$" + a.costPerTask.toFixed(2)).padStart(7)} ${(Math.round(a.msPerTask / 1000) + "s").padStart(6)}${pending}`);
+    }
+    const d = foreman.daily();
+    console.log(C.dim(`\ntoday (${d.day}): $${d.spentUsd.toFixed(2)} of $${d.limitUsd.toFixed(2)} daily budget`));
+    return;
+  }
+
+  if (cmd === "bench") {
+    const { benchCases, benchTable, runBench } = await import("./bench");
+    if (typeof flags.against === "string") {
+      const last = Number(typeof flags.last === "string" ? flags.last : 20);
+      const r = await runBench(cfg, ledger, foreman, { against: flags.against, last });
+      for (const res of r.results) console.log(`  ${res.case} → ${res.arm}: ${res.passed ? "PASS" : "fail"} · $${res.costUsd.toFixed(2)} · ${Math.round(res.ms / 1000)}s${res.error ? C.dim(` · ${res.error.slice(0, 80)}`) : ""}`);
+      printBench(r.table);
+      console.log(r.promoted ? C.sig(`  ★ promoted: ${flags.against} beats the champion on the same cases (bench.promoted)`) : C.dim(`  ${flags.against} is not promoted`));
+      return;
+    }
+    const cases = await benchCases(foreman, Number(typeof flags.last === "string" ? flags.last : 20));
+    if (flags.json) return console.log(JSON.stringify({ cases, table: benchTable(ledger) }, null, 2));
+    console.log(C.bold(`${cases.length} bench case(s) from merged runs`));
+    for (const c of cases) console.log(`  ${c.run}  ${C.dim(c.base.slice(0, 10))}  ${c.goal.slice(0, 70)}`);
+    printBench(benchTable(ledger));
+    return;
+  }
+
+  if (cmd === "replay" || cmd === "fork" || cmd === "takeover") {
+    const run = pos[1];
+    if (!run) { console.error(`usage: tfab ${cmd} <run>${cmd === "fork" ? " [--from step]" : ""}`); process.exit(2); }
+    if (cmd === "takeover") return printRun(foreman.takeover(run, "cli"));
+    let id: string | undefined;
+    const stop = narrate(ledger, () => id);
+    id = cmd === "replay" ? await foreman.replay(run) : await foreman.fork(run, (typeof flags.from === "string" ? flags.from : "seal") as any);
+    console.log(C.bold(`${cmd} ${run} → run ${id}`));
+    const s = await foreman.run(id);
+    stop();
+    console.log();
+    printRun(s);
+    if (s.status === "failed") process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === "kaizen") {
+    if (!foreman.cortex) { console.error("memory is off (memory.enabled: false)"); process.exit(1); }
+    const { kaizenNight } = await import("./kaizen");
+    const days = Number(typeof flags.days === "string" ? flags.days : 30);
+    const { plan, applied } = await kaizenNight(foreman.cortex, ledger, commentator, { apply: !!flags.apply, unusedDays: days });
+    if (flags.json) return console.log(JSON.stringify({ plan, applied }, null, 2));
+    console.log(C.bold(`kaizen night shift: ${plan.total} memories, ${plan.recalled} recalled`));
+    for (const d of plan.drops) console.log(`  ${C.sig("-")} ${d.id} ${C.dim(`(${d.kind}: ${d.reason})`)}`);
+    for (const s of plan.skills) console.log(`  ${C.bold("★")} skill "${s.tag}" from ${s.from.join(", ")}`);
+    if (!applied) return console.log(C.dim("dry run — nothing written; tfab kaizen --apply to apply"));
+    console.log(`applied: ${applied.forgotten.length} forgotten, ${applied.skills.length} skill PR(s) ${C.dim("(awaiting review)")}`);
+    return;
+  }
+
+  if (cmd === "patch") {
+    const { latestFindings, patchTasks } = await import("./patchpilot");
+    const from = typeof flags.from === "string" ? flags.from : undefined;
+    const minSev = String(cfg.raw?.patch_pilot?.min_severity ?? "critical").toLowerCase();
+    const findings = latestFindings(ledger, from);
+    const tasks = patchTasks(findings, minSev as any);
+    if (flags.json) return console.log(JSON.stringify({ findings: findings.length, tasks }, null, 2));
+    if (!tasks.length) return console.log(`No patch-pilot tasks in ${findings.length} finding(s) (min severity ${minSev}).`);
+    for (const t of tasks) console.log(`${C.sig("⚠")} ${t.vuln} in ${t.package} (${t.severity}) — ${t.goal}`);
+    if (flags.dry) return;
+    for (const t of tasks) {
+      const src = from ? foreman.state(from) : undefined;
+      const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+      const testCmd = typeof flags.test === "string" ? flags.test : src?.spec.testCmd;
+      const testDir = typeof flags.tests === "string" ? flags.tests : src?.spec.testDir;
+      if (!testCmd || !testDir) { console.error("need --test <cmd> --tests <dir> (or --from a run that has them)"); process.exit(2); }
+      const id = await foreman.start({
+        goal: t.goal, repo, testCmd, testDir, scope: t.scope, env: "prod",
+        tester: src?.spec.tester, builder: src?.spec.builder,
+        patchPilot: { vuln: t.vuln, package: t.package, severity: t.severity },
+      });
+      console.log(C.bold(`run ${id}`) + C.dim(" · patch pilot · acts at G2, then notifies"));
+      const s = await foreman.run(id);
+      printRun(s);
+    }
+    return;
+  }
+
+  if (cmd === "graph") {
+    const ix = cfg.memory.index;
+    if (ix?.kind !== "cognee") { console.error("the project graph needs memory.index.kind: cognee (with url)"); process.exit(1); }
+    const { CogneeIndex } = await import("./cognee");
+    const { buildProjectGraph } = await import("./graph");
+    const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+    const cognee = new CogneeIndex(ix.url, { apiKey: ix.apiKey, user: ix.user, password: ix.password });
+    const b = await buildProjectGraph(cognee, ledger, repo, { withTraces: !flags["no-traces"] });
+    console.log(`project graph ${C.bold(b.dataset)}: ${b.files} repo file(s), ${b.traces} run trace(s), cognified`);
+    return;
+  }
+
+  if (cmd === "router") {
+    if (pos[1] !== "serve") { console.error("usage: tfab router serve [--port 7171]"); process.exit(2); }
+    const { TokenRouter, upstreamsFromConfig } = await import("./tokenrouter");
+    const ups = upstreamsFromConfig(cfg.raw);
+    if (!ups.length) { console.error("no providers configured (providers.local / providers.<name> with endpoint)"); process.exit(1); }
+    const router = new TokenRouter(ups, ledger);
+    const port = Number(typeof flags.port === "string" ? flags.port : 7171);
+    const srv = router.serve(port);
+    console.log(`${C.bold("token router")} → http://${srv.hostname}:${srv.port}/v1  ${C.dim(`upstreams: ${ups.map((u) => `${u.name} (${u.models.join(",") || "*"})`).join(", ")} · every call in the ledger`)}`);
+    console.log(C.dim("point agents at it: TF_LOCAL_ENDPOINT=http://127.0.0.1:" + srv.port + "/v1 tfab task ... --builder native:<model>"));
+    return;
+  }
+
+  if (cmd === "growth") {
+    if (!growth) { console.error("the Growth Line is off (add a growth: section or gates.G4_external to factory.yaml)"); process.exit(1); }
+    const sub = pos[1] ?? "list";
+    if (sub === "publish") {
+      const run = pos[2];
+      if (!run) { console.error("usage: tfab growth publish <run> [--channel social]  — opens a G4 gate; nothing sends without approval"); process.exit(2); }
+      const channel = typeof flags.channel === "string" ? flags.channel : cfg.growth.channels[0] ?? "social";
+      const gate = growth.publishDraft(run, channel);
+      await growth.settled();
+      console.log(C.sig(`⏸ G4 ${gate}: publish the launch post for ${run} to ${channel}`));
+      console.log(C.dim(`  approve with: tfab approve ${gate}`));
+      return;
+    }
+    const drafts = growth.drafts();
+    const out = growth.outbound();
+    if (flags.json) return console.log(JSON.stringify({ drafts, outbound: out }, null, 2));
+    if (!drafts.length && !out.length) return console.log("No launch-kit drafts yet — they appear when a run merges (feature.shipped).");
+    console.log(C.bold("Launch-kit drafts"));
+    for (const d of drafts) {
+      console.log(`${C.bold(d.run)} ${C.dim(d.at.slice(0, 19).replace("T", " "))} ${C.dim(d.status)}`);
+      console.log(`  changelog: ${d.kit.changelog}`);
+      console.log(C.dim(`  post: ${d.kit.launchPost.split("\n")[0]}`));
+      console.log(C.dim(`  publish: tfab growth publish ${d.run}`));
+    }
+    if (out.length) {
+      console.log(C.bold("Outbound"));
+      for (const o of out) console.log(`  ${o.status === "sent" ? "✓" : o.status === "rejected" ? C.sig("✗") : C.sig("⏸")} ${o.channel.padEnd(8)} ${o.title} ${C.dim(`(${o.status}${o.gate ? ` · gate ${o.gate}` : ""})`)}`);
+    }
+    return;
+  }
+
+  if (cmd === "landing") {
+    const { generateLanding } = await import("./landing");
+    const r = await generateLanding(cfg, ledger, {
+      repo: typeof flags.repo === "string" ? flags.repo : ".",
+      baseUrl: typeof flags.base === "string" ? flags.base : undefined,
+    });
+    if (flags.json) return console.log(JSON.stringify({ dir: r.dir, variant: r.variant, files: Object.keys(r.files) }, null, 2));
+    console.log(C.bold(`landing page → ${r.dir}`) + C.dim(` · variant ${r.variant} (PostHog flag landing-headline)`));
+    for (const f of Object.keys(r.files)) console.log(`  ${f}`);
+    console.log(C.dim("  deploy this dir from the Ops role (staging/canary, G3); content comes from README/docs + launch-kit drafts"));
+    return;
+  }
+
+  if (cmd === "ops") {
+    const { deployerAvailable, doraMetrics } = await import("./ops");
+    const sub = pos[1] ?? "targets";
+    if (sub === "targets") {
+      const ts = Object.values(cfg.ops.targets);
+      if (!ts.length) return console.log('No ops.targets configured (add an "ops:" section to factory.yaml).');
+      for (const t of ts) {
+        const a = await deployerAvailable(t, cfg.airgapped);
+        console.log(`${a.ok ? "✓" : C.sig("○")} ${C.bold(t.name.padEnd(10))} ${t.adapter.padEnd(9)} ${C.dim(a.detail)}${t.healthUrl ? C.dim(` · slo ${t.healthUrl}`) : ""}`);
+      }
+      const rbs = Object.values(cfg.ops.runbooks);
+      if (rbs.length) {
+        console.log(C.bold("Runbooks (the only prod writes)"));
+        for (const r of rbs) console.log(`  ${C.bold(r.name.padEnd(16))} target ${r.target ?? "—"} · gate ${r.gate ?? "human"} ${C.dim(r.description ?? "")}`);
+      }
+      return;
+    }
+    if (sub === "metrics") {
+      const d = doraMetrics(ledger, Number(typeof flags.days === "string" ? flags.days : 30));
+      if (flags.json) return console.log(JSON.stringify(d, null, 2));
+      console.log(C.bold(`DORA · last ${d.windowDays} days`));
+      console.log(`  deploys ${d.deploys} (${d.deployFrequencyPerWeek}/week) · rollbacks ${d.rollbacks} · change-failure rate ${d.changeFailureRate === null ? "—" : (d.changeFailureRate * 100).toFixed(0) + "%"}`);
+      console.log(`  lead time p50 ${d.leadTimeP50Min === null ? "—" : d.leadTimeP50Min + " min"} · MTTR p50 ${d.mttrP50Min === null ? "—" : d.mttrP50Min + " min"}`);
+      for (const x of d.lastDeploys) console.log(C.dim(`  ${x.ts.slice(0, 19).replace("T", " ")} ${x.run} → ${x.env} ${x.revision}`));
+      for (const x of d.lastRollbacks) console.log(C.sig(`  ${x.ts.slice(0, 19).replace("T", " ")} ${x.run} ⚠ rollback: ${x.detail}`));
+      return;
+    }
+    if (sub === "run" || sub === "deploy") {
+      const name = sub === "deploy" ? "__deploy__" : pos[2];
+      const target = typeof flags.target === "string" ? flags.target : (sub === "deploy" ? pos[2] : "prod");
+      if (!name || !target) { console.error(`usage: tfab ops ${sub} ${sub === "deploy" ? "<staging|prod>" : "<runbook>"} [--target prod] [--revision sha]`); process.exit(2); }
+      if (sub === "run" && !cfg.ops.runbooks[name]) { console.error(`unknown runbook "${name}" (configured: ${Object.keys(cfg.ops.runbooks).join(", ") || "none"})`); process.exit(2); }
+      if (sub === "deploy" && !cfg.ops.targets[target]) { console.error(`no ops.targets.${target} configured`); process.exit(2); }
+      let id: string | undefined;
+      const stop = narrate(ledger, () => id);
+      id = await foreman.start({
+        goal: `${sub === "deploy" ? "deploy" : `runbook ${name}`} on ${target}`,
+        repo: resolve(typeof flags.repo === "string" ? flags.repo : "."),
+        testCmd: "true", testDir: ".",
+        env: target === "prod" ? "prod" : target === "staging" ? "staging" : "dev",
+        ops: { action: name, target, revision: typeof flags.revision === "string" ? flags.revision : undefined },
+      });
+      console.log(C.bold(`run ${id}`) + C.dim(` · ops ${name} on ${target}`));
+      const s = await foreman.run(id);
+      stop();
+      console.log();
+      printRun(s);
+      if (s.status === "failed") process.exitCode = 1;
+      return;
+    }
+    console.error('usage: tfab ops targets | run <runbook> [--target prod] | deploy <env> [--revision sha] | metrics [--days 30]');
+    process.exit(2);
+  }
+
+  if (cmd === "incident") {
+    const { triageIncident } = await import("./ops");
+    const since = Number(typeof flags.since === "string" ? flags.since : 24);
+    const rep = triageIncident(ledger, cfg, since);
+    if (flags.json) return console.log(JSON.stringify(rep, null, 2));
+    for (const l of rep.summary) console.log(l);
+    if (!rep.total) return;
+    if (flags.act) {
+      if (!rep.proposed) { console.log(C.dim("no runbook matches these events (set ops.runbooks.<name>.on keywords)")); return; }
+      const target = typeof flags.target === "string" ? flags.target : "prod";
+      const id = await foreman.start({
+        goal: `incident: run "${rep.proposed}" on ${target} (triage of last ${since}h)`,
+        repo: resolve(typeof flags.repo === "string" ? flags.repo : "."),
+        testCmd: "true", testDir: ".", env: target === "prod" ? "prod" : "dev",
+        ops: { action: rep.proposed, target },
+      });
+      console.log(C.sig(`⏸ run ${id} — waiting at G3 · tfab approve <gate>`));
+      const s = await foreman.run(id);
+      return printRun(s);
+    }
+    return;
+  }
+
+  if (cmd === "audit") {
+    const { exportAudit, verifyAudit } = await import("./audit");
+    const sub = pos[1] ?? "export";
+    if (sub === "export") {
+      const out = typeof flags.out === "string" ? flags.out : undefined;
+      if (out) cfg.audit.outDir = resolve(out);
+      const r = exportAudit(ledger, cfg);
+      const v = verifyAudit(r.dir, cfg.audit.signingKey);
+      if (flags.json) return console.log(JSON.stringify({ ...r, verify: v }, null, 2));
+      console.log(`${C.bold("audit export")} → ${r.dir}`);
+      console.log(`  ${r.manifest.events} events · head ${r.manifest.head.slice(0, 12)}… · prev_head ${String(r.manifest.prev_head).slice(0, 12)}…${r.manifest.sig ? " · signed " + r.manifest.sig.slice(0, 24) + "…" : " · unsigned (set audit.signing_key)"}`);
+      console.log(`  verify: ${v.ok ? C.bold("ok") : C.sig("BROKEN: " + (v.error ?? `at event ${v.brokenAt}`))}`);
+      if (!v.ok) process.exitCode = 1;
+      return;
+    }
+    if (sub === "verify") {
+      const dir = pos[2] ? resolve(pos[2]) : cfg.audit.outDir;
+      const v = verifyAudit(dir, cfg.audit.signingKey);
+      if (flags.json) return console.log(JSON.stringify(v, null, 2));
+      console.log(v.ok ? `audit bundle verified · ${v.count} events${v.sigOk ? " · signature ok" : ""}` : C.sig(`audit bundle BROKEN: ${v.error ?? `at event ${v.brokenAt}`}`));
+      if (!v.ok) process.exitCode = 1;
+      return;
+    }
+    console.error("usage: tfab audit export [--out dir] | tfab audit verify <dir>");
+    process.exit(2);
+  }
+
   if (cmd === "up") {
     const port = Number(typeof flags.port === "string" ? flags.port : 7070);
     for (const f of lintConfig(cfg)) console.log(`${f.level === "error" ? C.sig("error") : C.dim("warn ")} ${f.id} ${C.dim(f.message)}`);
-    const srv = serve(foreman, cfg, port);
+    const srv = serve(foreman, cfg, port, commentator, growth);
     console.log(`${C.bold("taktfab cockpit")} → http://${srv.hostname}:${srv.port}  ${C.dim(`(driver ${cfg.driver} · ledger ${cfg.ledgerPath})`)}`);
+    if (cfg.auth.tokens.length) console.log(C.dim(`auth: ${cfg.auth.tokens.map((t) => `${t.name}:${t.role}`).join(", ")} — open with #token=<token> in the URL (roles: viewer < approver < admin)`));
     return;
   }
 
