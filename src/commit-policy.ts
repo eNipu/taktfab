@@ -14,13 +14,16 @@ export const NO_SIGNATURE_RULE = `${NO_SIGNATURE_MARKER}
 - NEVER include \`Co-Authored-By:\`, \`Signed-off-by:\`, \`Generated-by:\`, \`Assisted-by:\`, or any AI/model/tool attribution lines in commit messages.`;
 
 /** Trailer lines that must never appear in a no-signature commit message. */
-const BANNED_TRAILER_LINE = /^\s*(co-authored-by|signed-off-by|generated-by|generated-with|assisted-by|assisted-with|authored-by|made-with|powered-by)\s*:/i;
+const BANNED_TRAILER_LINE = /^\s*(co-authored-by|signed-off-by|generated-by|generated-with|assisted-by|assisted-with|authored-by|made-with|powered-by|claude-session)\s*:/i;
 
 /** Footers/lines advertising AI/model generation (e.g. "🤖 Generated with Claude Code"). */
-const AI_ATTRIBUTION_LINE = /^\s*(?:🤖\s*)?(?:generated|created|authored|written|assisted|built|made|powered)\s+(?:with|by)\s+.*(?:claude|anthropic|openai|codex|chatgpt|gpt|opus|sonnet|haiku|gemini|copilot|cursor|antigravity|opencode|deepseek|qwen|llama|mistral|aider|cline|windsurf|devin|llm|\bai\b)/i;
+const AI_ATTRIBUTION_LINE = /^\s*(?:🤖\s*)?(?:generated|created|authored|written|assisted|built|made|powered)\s+(?:with|by)\s+.*(?:claude|anthropic|openai|codex|chatgpt|gpt|opus|sonnet|haiku|gemini|copilot|cursoragent|cursor|antigravity|opencode|deepseek|qwen|llama|mistral|aider|cline|windsurf|devin|factory-droid|\[bot\]|llm|\bai\b)/i;
 
-/** Any mention of model/vendor emails in trailers. */
+/** Any mention of model/vendor emails in trailers or author/committer identities. */
 const MODEL_EMAIL_LINE = /noreply@(?:anthropic|openai|github|google)\.com|users\.noreply\.github\.com.*(?:claude|codex|copilot|bot)|(?:claude|codex|gemini|copilot|anthropic-bot)@/i;
+
+/** Patterns matching AI agents/bots in git author or committer name/email. */
+const AI_IDENT_RE = /claude|anthropic|\[bot\]|factory-droid|codex|openai|chatgpt|copilot|cursoragent|gemini|aider|opencode|antigravity/i;
 
 /** Strip all forbidden signature/attribution trailers from a commit message. */
 export function sanitizeCommitMessage(message: string): string {
@@ -70,19 +73,23 @@ export interface CommitCheckResult {
   violations: string[];
 }
 
-/** Layer 3 verification gate: verify a commit is unsigned (`%G? == N`) and free of AI/model trailers. */
+/** Layer 3 verification gate: verify a commit is unsigned (`%G? == N`), has human author/committer identity, and is free of AI/model trailers. */
 export async function verifyCommitClean(repo: string, rev = "HEAD"): Promise<CommitCheckResult> {
-  const r = await git(["log", "-1", "--format=%H%n%G?%n%B", rev], repo);
+  const r = await git(["log", "-1", "--format=%H%n%G?%n%an <%ae>%n%cn <%ce>%n%B", rev], repo);
   if (r.code !== 0) {
     return { ok: false, rev, sigStatus: "?", subject: "", violations: [`git log failed for ${rev}: ${r.stderr.trim()}`] };
   }
   const lines = r.stdout.replace(/\r\n/g, "\n").split("\n");
   const hash = lines[0]?.trim() ?? rev;
   const sigStatus = lines[1]?.trim() ?? "?";
-  const body = lines.slice(2).join("\n").trim();
+  const authorIdent = lines[2]?.trim() ?? "";
+  const committerIdent = lines[3]?.trim() ?? "";
+  const body = lines.slice(4).join("\n").trim();
   const subject = body.split("\n")[0] ?? "";
   const violations: string[] = [];
   if (sigStatus !== "N") violations.push(`commit ${hash.slice(0, 10)} is signed (git %G?=${sigStatus}; expected N = unsigned)`);
+  if (AI_IDENT_RE.test(authorIdent)) violations.push(`AI/bot author identity: ${authorIdent}`);
+  if (AI_IDENT_RE.test(committerIdent)) violations.push(`AI/bot committer identity: ${committerIdent}`);
   violations.push(...findCommitMessageViolations(body));
   return { ok: violations.length === 0, rev: hash, sigStatus, subject, violations };
 }
@@ -102,11 +109,19 @@ export async function verifyCommitRange(repo: string, range: string): Promise<{ 
 
 export const HOOK_MARKER = "# Installed by Taktfab (commit-policy)";
 
-/** Portable POSIX `.githooks/commit-msg` hook (BSD awk + GNU awk + mawk + BusyBox compatible). */
+/** Portable POSIX `.githooks/commit-msg` hook (BSD awk + GNU awk + mawk + BusyBox compatible).
+ *  Blocks AI/bot author or committer identities AND strips AI/model trailers & attribution footers. */
 export const COMMIT_MSG_HOOK_SCRIPT = `#!/bin/sh
-${HOOK_MARKER}: strip AI/model trailers and attribution footers.
+${HOOK_MARKER}: block AI/bot git identities and strip AI/model trailers and attribution footers.
 set -eu
 MSG_FILE="$1"
+AGENTS='claude|anthropic|\\[bot\\]|factory-droid|codex|openai|chatgpt|copilot|cursoragent|gemini|aider|opencode|antigravity'
+
+if { git var GIT_AUTHOR_IDENT; git var GIT_COMMITTER_IDENT; } | grep -qiE "$AGENTS"; then
+  echo "commit refused: no AI agent or tool may author or sign a commit" >&2
+  exit 1
+fi
+
 TMP1="\${MSG_FILE}.taktfab.1"
 TMP2="\${MSG_FILE}.taktfab.2"
 trap 'rm -f "$TMP1" "$TMP2"' EXIT
@@ -115,10 +130,10 @@ awk '
 {
   low = tolower($0)
   sub(/^[ \\t\\r]*/, "", low)
-  if (low ~ /^(co-authored-by|signed-off-by|generated-by|generated-with|assisted-by|assisted-with|authored-by|made-with|powered-by)[ \\t\\r]*:/) next
+  if (low ~ /^(co-authored-by|signed-off-by|generated-by|generated-with|assisted-by|assisted-with|authored-by|made-with|powered-by|claude-session)[ \\t\\r]*:/) next
   if (low ~ /noreply@(anthropic|openai|github|google)\\.com/ || low ~ /(claude|codex|gemini|copilot|anthropic-bot)@/) next
   sub(/^🤖[ \\t\\r]*/, "", low)
-  if (low ~ /^(generated|created|authored|written|assisted|built|made|powered)[ \\t\\r]+(with|by)[ \\t\\r]+/ && low ~ /(claude|anthropic|openai|codex|chatgpt|gpt|opus|sonnet|haiku|gemini|copilot|cursor|antigravity|opencode|deepseek|qwen|llama|mistral|aider|cline|windsurf|devin|llm|[^a-z]ai([^a-z]|$))/) next
+  if (low ~ /^(generated|created|authored|written|assisted|built|made|powered)[ \\t\\r]+(with|by)[ \\t\\r]+/ && low ~ /(claude|anthropic|openai|codex|chatgpt|gpt|opus|sonnet|haiku|gemini|copilot|cursoragent|cursor|antigravity|opencode|deepseek|qwen|llama|mistral|aider|cline|windsurf|devin|factory-droid|\\[bot\\]|llm|[^a-z]ai([^a-z]|$))/) next
   print $0
 }
 ' "$MSG_FILE" > "$TMP1"

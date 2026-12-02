@@ -47,16 +47,25 @@ describe("3-layer zero-signature commit policy", () => {
     const agentsText = readFileSync(join(repo, "AGENTS.md"), "utf8");
     expect(agentsText.split(NO_SIGNATURE_MARKER).length - 1).toBe(1);
 
-    // Real commit through the installed hook strips 🤖 emoji footers, Generated-with, & Co-Authored-By automatically
+    // Real commit through the installed hook strips 🤖 emoji footers, Claude-Session, Generated-with, & Co-Authored-By
     write(repo, { "README.md": "# Demo\n" });
     await gitOk(["add", "README.md"], repo);
-    await gitOk(["commit", "-m", "docs: add readme\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\nGenerated-with: Cursor\nCo-Authored-By: Claude Sonnet <noreply@anthropic.com>"], repo);
+    await gitOk(["commit", "-m", "docs: add readme\n\nClaude-Session: abc123\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\nGenerated-with: Cursor\nCo-Authored-By: Claude Sonnet <noreply@anthropic.com>"], repo);
     const check = await verifyCommitClean(repo, "HEAD");
     expect(check.ok).toBe(true);
     expect(check.sigStatus).toBe("N");
     expect(check.violations).toEqual([]);
     const rawMsg = await gitOk(["log", "-1", "--format=%B"], repo);
     expect(rawMsg.trim()).toBe("docs: add readme");
+
+    // Hook also refuses AI/bot GIT_AUTHOR_IDENT / GIT_COMMITTER_IDENT (adopted from AegisTARA)
+    write(repo, { "README.md": "# Bot test\n" });
+    await gitOk(["add", "README.md"], repo);
+    const { git } = await import("../src/proc");
+    const botCommit = await git(["-c", "user.name=Claude Code", "-c", "user.email=claude@anthropic.com", "commit", "--no-gpg-sign", "-m", "docs: bot author"], repo);
+    expect(botCommit.code).not.toBe(0);
+    expect(botCommit.stderr).toContain("no AI agent or tool");
+    await gitOk(["checkout", "--", "README.md"], repo);
 
     // Refuses to silently clobber a pre-existing custom core.hooksPath (e.g. .husky) unless force: true
     await gitOk(["config", "--local", "core.hooksPath", ".husky"], repo);
