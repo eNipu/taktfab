@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadBacklog, nextReadyTask, runAutopilot, saveBacklog, type BacklogFile } from "../src/autopilot";
+import { addBacklogTask, importMarkdownBacklog, loadBacklog, nextReadyTask, runAutopilot, saveBacklog, type BacklogFile } from "../src/autopilot";
 import { commitArgs, findCommitMessageViolations, installRepoGuard, mergeArgs, NO_SIGNATURE_MARKER, sanitizeCommitMessage, verifyCommitClean, verifyCommitRange } from "../src/commit-policy";
 import { normalize } from "../src/config";
 import { assessComplexity, dispatchTask } from "../src/dispatcher";
@@ -318,5 +318,32 @@ describe("Autopilot outer loop (DAG, escalation cascade, zero-signature verify, 
     expect(saved.tasks.find((t) => t.id === "W1")?.status).toBe("done");
     expect(saved.tasks.find((t) => t.id === "A1")?.status).toBe("pending"); // NOT failed
     expect(saved.tasks.find((t) => t.id === "A2")?.status).toBe("pending");
+  });
+
+  test("addBacklogTask and importMarkdownBacklog populate .taktfab/autopilot.json cleanly without duplicates", async () => {
+    const repo = await demoRepo();
+    const backlogPath = join(repo, ".taktfab", "autopilot.json");
+    const t1 = addBacklogTask(backlogPath, repo, { goal: "Fix typo in README", scope: ["README.md"] });
+    expect(t1.id).toBe("T1");
+    expect(t1.status).toBe("pending");
+
+    const mdPath = join(repo, "BACKLOG.md");
+    write(repo, {
+      "BACKLOG.md": [
+        "# Backlog",
+        "- [x] Already finished item",
+        "- [ ] Fix typo in README",
+        "- [ ] **B1:** Add pagination endpoint",
+        "| ID | Task | Status |",
+        "|---|---|---|",
+        "| **T0.1** | Done task | **DONE** |",
+        "| **T1.1** | **GitHub PR loop**: push branch and open PR | pending |",
+      ].join("\n"),
+    });
+    const imp = importMarkdownBacklog(mdPath, backlogPath, repo);
+    expect(imp.added.map((t) => t.id)).toEqual(["B1", "T1.1"]);
+    expect(imp.skipped).toBe(2); // duplicate "Fix typo in README" + DONE row T0.1
+    const all = loadBacklog(backlogPath);
+    expect(all.tasks.map((t) => t.id)).toEqual(["T1", "B1", "T1.1"]);
   });
 });

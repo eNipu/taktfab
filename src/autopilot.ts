@@ -6,7 +6,7 @@
 // trips a circuit breaker after consecutive failures.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { verifyCommitClean } from "./commit-policy";
+import { detectRepoTestSetup, verifyCommitClean } from "./commit-policy";
 import type { Config } from "./config";
 import { type ComplexityTier, type DispatchDecision, dispatchTask } from "./dispatcher";
 import { fitnessRows } from "./fitness";
@@ -93,6 +93,129 @@ export function saveBacklog(path: string, backlog: BacklogFile): void {
   const full = resolve(path);
   mkdirSync(dirname(full), { recursive: true });
   writeFileSync(full, JSON.stringify(backlog, null, 2) + "\n");
+}
+
+/** Load an existing backlog or create a fresh one with auto-detected repo test defaults. */
+export function ensureBacklog(path: string, repo: string): BacklogFile {
+  const full = resolve(path);
+  if (existsSync(full)) return loadBacklog(full);
+  const det = detectRepoTestSetup(resolve(repo));
+  const fresh: BacklogFile = {
+    version: 1,
+    defaults: { testCmd: det.testCmd, testDir: det.testDir, noSignature: true },
+    tasks: [],
+  };
+  saveBacklog(full, fresh);
+  return fresh;
+}
+
+/** Append one pending task to the backlog (auto-assigning `T<n>` id if omitted). */
+export function addBacklogTask(
+  path: string,
+  repo: string,
+  task: Omit<BacklogTask, "id" | "status"> & { id?: string },
+): BacklogTask {
+  const b = ensureBacklog(path, repo);
+  // Drop untouched placeholder example task when the user adds their first real task
+  if (b.tasks.length === 1 && b.tasks[0]!.id === "T1" && b.tasks[0]!.status === "skipped" && /example task/i.test(b.tasks[0]!.goal)) {
+    b.tasks = [];
+  }
+  const used = new Set(b.tasks.map((t) => t.id));
+  let id = task.id?.trim() || "";
+  if (!id) {
+    let n = b.tasks.length + 1;
+    while (used.has(`T${n}`)) n++;
+    id = `T${n}`;
+  } else if (used.has(id)) {
+    throw new Error(`task id "${id}" already exists in ${resolve(path)}`);
+  }
+  const created: BacklogTask = {
+    id,
+    goal: task.goal.trim(),
+    ...(task.scope?.length ? { scope: task.scope } : {}),
+    ...(task.testCmd ? { testCmd: task.testCmd } : {}),
+    ...(task.testDir ? { testDir: task.testDir } : {}),
+    ...(task.env ? { env: task.env } : {}),
+    ...(task.dependsOn?.length ? { dependsOn: task.dependsOn } : {}),
+    ...(task.forceTier !== undefined ? { forceTier: task.forceTier } : {}),
+    status: "pending",
+  };
+  b.tasks.push(created);
+  saveBacklog(path, b);
+  return created;
+}
+
+/**
+ * Parse unchecked Markdown tasks from any BACKLOG.md / TODO.md file into `.taktfab/autopilot.json`:
+ *   - Checkbox items: `- [ ] **T1.1** Fix auth timeout` or `- [ ] Add pagination`
+ *   - Table rows:     `| **T1.1** | **GitHub PR workflow**: ... | ... |` (skips rows marked DONE)
+ * Deduplicates by existing task id or normalized goal text.
+ */
+export function importMarkdownBacklog(
+  markdownPath: string,
+  backlogPath: string,
+  repo: string,
+): { added: BacklogTask[]; skipped: number } {
+  const fullMd = resolve(markdownPath);
+  if (!existsSync(fullMd)) throw new Error(`markdown backlog not found: ${fullMd}`);
+  const text = readFileSync(fullMd, "utf8");
+  const b = ensureBacklog(backlogPath, repo);
+  if (b.tasks.length === 1 && b.tasks[0]!.id === "T1" && b.tasks[0]!.status === "skipped" && /example task/i.test(b.tasks[0]!.goal)) {
+    b.tasks = [];
+  }
+
+  const usedIds = new Set(b.tasks.map((t) => t.id));
+  const usedGoals = new Set(b.tasks.map((t) => t.goal.toLowerCase().trim()));
+  const added: BacklogTask[] = [];
+  let skipped = 0;
+
+  const stripMd = (s: string) => s.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/\s+/g, " ").trim();
+  const nextId = () => {
+    let n = b.tasks.length + 1;
+    while (usedIds.has(`T${n}`)) n++;
+    return `T${n}`;
+  };
+
+  for (const rawLine of text.replace(/\r\n/g, "\n").split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // 1. Markdown checkbox: - [ ] ... or * [ ] ...
+    const cb = /^[-*]\s+\[\s\]\s+(.+)$/.exec(line);
+    if (cb) {
+      let body = stripMd(cb[1]!);
+      let id: string | undefined;
+      const idPrefix = /^([A-Za-z]{1,4}\d+(?:\.\d+)?)\s*[:—–-]\s*(.+)$/.exec(body);
+      if (idPrefix) { id = idPrefix[1]!; body = idPrefix[2]!.trim(); }
+      if (!body || usedGoals.has(body.toLowerCase()) || (id && usedIds.has(id))) { skipped++; continue; }
+      const t: BacklogTask = { id: id ?? nextId(), goal: body, status: "pending" };
+      usedIds.add(t.id);
+      usedGoals.add(body.toLowerCase());
+      b.tasks.push(t);
+      added.push(t);
+      continue;
+    }
+
+    // 2. Markdown table row: | ID | Task | ... | (ignore headers, separators, and DONE rows)
+    if (line.startsWith("|") && line.endsWith("|")) {
+      const cols = line.slice(1, -1).split("|").map((c) => stripMd(c));
+      if (cols.length < 2) continue;
+      if (cols.every((c) => /^[-:\s]+$/.test(c))) continue;
+      const rawId = cols[0]!;
+      const goal = cols[1]!;
+      if (!/^[A-Za-z]{1,4}\d+(?:\.\d+)?$/.test(rawId)) continue;
+      if (cols.some((c) => /\bDONE\b/i.test(c))) { skipped++; continue; }
+      if (!goal || usedIds.has(rawId) || usedGoals.has(goal.toLowerCase())) { skipped++; continue; }
+      const t: BacklogTask = { id: rawId, goal, status: "pending" };
+      usedIds.add(t.id);
+      usedGoals.add(goal.toLowerCase());
+      b.tasks.push(t);
+      added.push(t);
+    }
+  }
+
+  if (added.length) saveBacklog(backlogPath, b);
+  return { added, skipped };
 }
 
 /** Return the next pending task whose dependencies are all `done` (or null if none ready). */

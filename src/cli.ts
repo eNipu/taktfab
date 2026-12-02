@@ -104,6 +104,10 @@ Usage:
                                     AGENTS.md rule, .taktfab/autopilot.json) into any repository
   tfab autopilot [--repo ../OtherRepo] [--backlog file] [--max N] [--dry] [--allow-signature] [--json]
                                     run the autonomous complexity-routed loop over a repo's backlog
+  tfab next [--repo .] [--backlog file] [--dry] [--allow-signature] [--json]
+                                    run ONLY the next ready task from the backlog (shorthand for autopilot --max 1)
+  tfab backlog [list | add "<goal>" [--id T1] [--scope a,b] [--depends T0] [--tier 0|1|2] | import <BACKLOG.md>]
+                                    view, add, or import Markdown tasks into .taktfab/autopilot.json
 
 Global flags: --config <factory.yaml> --driver local|docker|apple-container|smolvm|kata`;
 
@@ -306,6 +310,60 @@ async function main() {
       : C.sig(`commit policy VIOLATED (${r.rev.slice(0, 10)}):\n  - ${r.violations.join("\n  - ")}`));
     if (!r.ok) process.exitCode = 1;
     return;
+  }
+
+  if (cmd === "backlog") {
+    const sub = pos[1] ?? "list";
+    const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+    const backlogPath = resolve(typeof flags.backlog === "string" ? flags.backlog : join(repo, ".taktfab", "autopilot.json"));
+    const { addBacklogTask, ensureBacklog, importMarkdownBacklog, nextReadyTask } = await import("./autopilot");
+    const { dispatchTask } = await import("./dispatcher");
+    if (sub === "add") {
+      const goal = pos.slice(2).join(" ").trim();
+      if (!goal) { console.error('usage: tfab backlog add "<goal>" [--id T1] [--scope a,b] [--depends T0] [--tier 0|1|2] [--test cmd] [--tests dir] [--repo .]'); process.exit(2); }
+      const scope = typeof flags.scope === "string" ? flags.scope.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      const dependsOn = typeof flags.depends === "string" ? flags.depends.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+      const forceTier = typeof flags.tier === "string" && ["0", "1", "2"].includes(flags.tier) ? (Number(flags.tier) as 0 | 1 | 2) : undefined;
+      const env = typeof flags.env === "string" && (flags.env === "staging" || flags.env === "prod") ? flags.env : undefined;
+      const t = addBacklogTask(backlogPath, repo, {
+        id: typeof flags.id === "string" ? flags.id : undefined,
+        goal, scope, dependsOn, forceTier, env,
+        testCmd: typeof flags.test === "string" ? flags.test : undefined,
+        testDir: typeof flags.tests === "string" ? flags.tests : undefined,
+      });
+      const b = ensureBacklog(backlogPath, repo);
+      const d = dispatchTask({ goal: t.goal, scope: t.scope, testCmd: t.testCmd ?? b.defaults?.testCmd, testDir: t.testDir ?? b.defaults?.testDir, env: t.env, forceTier: t.forceTier });
+      if (flags.json) return console.log(JSON.stringify({ task: t, dispatch: d }, null, 2));
+      console.log(`${C.bold(`added ${t.id}`)} · T${d.assessment.tier} (${d.assessment.label}, score ${d.assessment.score}) · builder=${d.builder} · ${t.goal}`);
+      return;
+    }
+    if (sub === "import") {
+      const md = pos[2];
+      if (!md) { console.error("usage: tfab backlog import <BACKLOG.md> [--repo .] [--backlog file]"); process.exit(2); }
+      const r = importMarkdownBacklog(md, backlogPath, repo);
+      if (flags.json) return console.log(JSON.stringify(r, null, 2));
+      console.log(`${C.bold(`imported ${r.added.length} task(s)`)} into ${backlogPath}${r.skipped ? C.dim(` (${r.skipped} skipped/already present)`) : ""}`);
+      for (const t of r.added) console.log(`  ${t.id.padEnd(6)} ${t.goal}`);
+      return;
+    }
+    if (sub === "list") {
+      const b = ensureBacklog(backlogPath, repo);
+      const next = nextReadyTask(b);
+      const rows = b.tasks.map((t) => {
+        const d = dispatchTask({ goal: t.goal, scope: t.scope, testCmd: t.testCmd ?? b.defaults?.testCmd, testDir: t.testDir ?? b.defaults?.testDir, env: t.env, forceTier: t.forceTier });
+        return { ...t, status: t.status ?? "pending", next: next?.id === t.id, tier: t.tier ?? d.assessment.tier, score: t.score ?? d.assessment.score, builder: d.builder };
+      });
+      if (flags.json) return console.log(JSON.stringify({ backlogPath, defaults: b.defaults, next: next?.id ?? null, tasks: rows }, null, 2));
+      if (!rows.length) return console.log(`Backlog is empty (${backlogPath}). Add tasks with \`tfab backlog add "<goal>"\` or \`tfab backlog import <BACKLOG.md>\`.`);
+      console.log(`${C.bold("backlog")} · ${backlogPath} · ${rows.filter((r) => r.status === "pending").length} pending / ${rows.length} total`);
+      for (const r of rows) {
+        const mark = r.next ? C.sig("→") : " ";
+        console.log(`${mark} ${r.id.padEnd(6)} ${r.status.padEnd(9)} T${r.tier} (${String(r.score).padStart(2)}) ${r.builder.padEnd(22)} ${r.goal}${r.dependsOn?.length ? C.dim(` [after ${r.dependsOn.join(",")}]`) : ""}`);
+      }
+      return;
+    }
+    console.error('usage: tfab backlog [list | add "<goal>" | import <BACKLOG.md>] [--repo .]');
+    process.exit(2);
   }
 
   if (cmd === "autopilot" && pos[1] === "install") {
@@ -822,8 +880,9 @@ async function main() {
     } finally { ledger.close(); }
   }
 
-  if (cmd === "autopilot") {
-    const sub = pos[1];
+  if (cmd === "autopilot" || cmd === "next") {
+    const isNext = cmd === "next";
+    const sub = isNext ? undefined : pos[1];
     if (sub && sub !== "run") {
       ledger.close();
       console.error(`unknown autopilot subcommand "${sub}" (expected: tfab autopilot [install|run] [--repo dir] [--backlog file])`);
@@ -832,7 +891,7 @@ async function main() {
     const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
     const { runAutopilot } = await import("./autopilot");
     const backlogPath = resolve(typeof flags.backlog === "string" ? flags.backlog : join(repo, ".taktfab", "autopilot.json"));
-    const maxTasks = typeof flags.max === "string" ? Number(flags.max) : undefined;
+    const maxTasks = isNext ? 1 : typeof flags.max === "string" ? Number(flags.max) : undefined;
     try {
       const report = await runAutopilot(foreman, ledger, cfg, {
         repo,
@@ -843,7 +902,11 @@ async function main() {
       });
       if (flags.json) { console.log(JSON.stringify(report, null, 2)); if (report.haltedByCircuitBreaker || report.haltedByAndon) process.exitCode = 1; return; }
       const badge = report.haltedByAndon ? C.sig(" · HALTED (Andon)") : report.haltedByCircuitBreaker ? C.sig(" · HALTED (circuit breaker)") : "";
-      console.log(`${C.bold(report.dryRun ? "autopilot dry-run" : "autopilot")} · ${report.repo} · ${report.processed.length} task(s)${badge}`);
+      const label = isNext ? (report.dryRun ? "next (dry-run)" : "next") : (report.dryRun ? "autopilot dry-run" : "autopilot");
+      console.log(`${C.bold(label)} · ${report.repo} · ${report.processed.length} task(s)${badge}`);
+      if (!report.processed.length) {
+        console.log(C.dim(`  no ready pending tasks in ${backlogPath}. Add one with \`tfab backlog add "<goal>"\` or \`tfab backlog import <BACKLOG.md>\`.`));
+      }
       for (const t of report.processed) {
         console.log(`  ${t.id.padEnd(6)} T${t.tier} (${String(t.score).padStart(2)}) ${t.status.padEnd(9)} builder=${t.builder} tester=${t.tester}${t.escalations ? ` esc=${t.escalations}` : ""}${t.commit ? ` ${t.commit.slice(0, 10)}` : ""}${t.error ? ` — ${t.error}` : ""}`);
       }
