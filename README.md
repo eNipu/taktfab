@@ -411,6 +411,9 @@ Taktfab names its parts after the lean manufacturing ideas they come from.
 
 - [BLUEPRINT.md](BLUEPRINT.md): architecture, team roles, sandboxes, memory, observability and the business model
 - [docs/decisions.md](docs/decisions.md): the decision log
+- [docs/business.md](docs/business.md): monetization, open-core boundary and go-to-market
+- [docs/team-oneclick-backlog.md](docs/team-oneclick-backlog.md): One-Click Team Factory + OSS Langfuse verification log and sprint backlog
+- [docs/autonomy-loop.md](docs/autonomy-loop.md): autonomous planning/build/verify/ongoing loop architecture and inspirations
 - [docs/harnesses.md](docs/harnesses.md): pluggable agent harnesses
 - [docs/brain.md](docs/brain.md): planning, task splitting and budgeting
 - [docs/governance.md](docs/governance.md): gates, linting, sanitizing and reactions

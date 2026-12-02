@@ -37,9 +37,15 @@ export function lintConfig(cfg: Config, extraPacks: string[] = []): Finding[] {
     if (web && writes && (name === "builder" || name === "tester")) {
       out.push({ id: "PY006", level: "error", message: `role "${name}" can read untrusted web content and write code: lethal trifecta. Remove the web tool or add a gate.` });
     }
-    const arms = r.harness === "ledger" ? r.candidates.map(parseArm) : [{ harness: r.harness, model: r.model }];
+    const arms = r.harness === "ledger"
+      ? r.candidates.map(parseArm)
+      : [(() => { const p = parseArm(r.harness); return { harness: p.harness, model: r.model ?? p.model }; })()];
     for (const a of arms) {
-      if (cfg.commercial && SUBSCRIPTION_HARNESSES.has(a.harness) && !a.model?.startsWith("api:")) {
+      if (
+        cfg.commercial &&
+        SUBSCRIPTION_HARNESSES.has(a.harness) &&
+        !(a.model?.startsWith("api:") || r.authMode === "api_key" || r.authMode === "enterprise_seat")
+      ) {
         out.push({ id: "PY015", level: "error", message: `role "${name}" uses ${a.harness} on a consumer subscription, but factory.commercial is true. Use API keys or an enterprise plan (D5).` });
       }
     }
@@ -68,6 +74,9 @@ export function lintConfig(cfg: Config, extraPacks: string[] = []): Finding[] {
   }
   if (cfg.driver === "kata" && cfg.network !== "none") {
     out.push({ id: "PY016", level: "warn", message: `runtime.defaults.network is "${cfg.network}" but kata bays run without CNI: egress is fail-closed "none" regardless.` });
+  }
+  if (cfg.driver === "docker" && cfg.network === "egress-allowlist") {
+    out.push({ id: "PY016", level: "warn", message: 'runtime.defaults.network is "egress-allowlist" with the docker driver, which cannot enforce a per-host allowlist: docker bays fail closed to --network none.' });
   }
   if (cfg.agents.inBay && cfg.driver === "smolvm") {
     for (const m of cfg.agents.mounts) {

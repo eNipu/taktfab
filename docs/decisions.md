@@ -192,3 +192,45 @@ Details: [BLUEPRINT.md](../BLUEPRINT.md) §7.1.
 Offer iii only as an optional integration Line.
 
 **Why.** The iii engine is under the Elastic License 2.0, which forbids offering it as a managed service. That conflicts with Taktfab Cloud and with D6. It is also pre-1.0, with breaking changes to its core primitives in April 2026. Details: [inspiration-iii.md](inspiration-iii.md).
+
+---
+
+## D14 — Observability: OTLP-first with durable outbox; Langfuse OSS opt-in, no paid gateway · *Accepted 2026-12-02*
+
+**Decision.** Integrate open-source **Langfuse (MIT)** without any paid LLM gateway or Langfuse Enterprise license, using a three-tier model:
+1. **Default One-Click Team stack ships zero extra telemetry containers.** Taktfab’s own Gemba cockpit, `flow`, `fitness`, and `ops` views cover day-one team visibility in <500 MB RAM.
+2. **External / BYO OTLP + Langfuse push (`src/telemetry.ts`)** backed by a **durable outbox cursor** (`last_exported_seq` in the ledger store, drained by a worker/daemon plus explicit `flush()` on CLI exit) — never fire-and-forget `Ledger.subscribe()`. Emits standard OTLP/HTTP JSON (`POST /api/public/otel/v1/traces`) with deterministic W3C 32-char lowercase hex `traceId = sha256(runId).slice(0, 32)`, plus idempotent Langfuse score upserts (`POST /api/public/scores` with `id: "${runId}:${role}:reward"`) when Langfuse is configured.
+3. **Self-hosted Langfuse OSS via opt-in profile (`docker compose --profile langfuse up`)**, using Langfuse’s headless initialization (`LANGFUSE_INIT_ORG_*`, `LANGFUSE_INIT_PROJECT_*`, `LANGFUSE_INIT_PROJECT_PUBLIC_KEY`, `LANGFUSE_INIT_PROJECT_SECRET_KEY`) on a dedicated port (`:3030`, avoiding Postiz `:3000`) with ClickHouse memory caps and a dedicated Postgres database.
+
+**Why (adversarially verified across three reviewer models).**
+- **No paid gateway needed:** Langfuse OSS (MIT) includes tracing, spans/generations, prompts, datasets, evals, org-level SSO/RBAC, and native `/api/public/otel` + `/api/public/ingestion` with no volume or seat limits. Moreover, subscription/vendor CLIs (`claude-code`, `codex-acp`, `gemini-cli`) bypass any LLM gateway per D5, so tracing must originate from the Foreman/Ledger anyway.
+- **Why not bundle 6-container Langfuse v3 by default:** Langfuse v3 requires Web, Worker, Postgres, ClickHouse (8 GiB RAM recommended), Redis/Valkey, and MinIO (~12–16 GB RAM recommended), splits backups across three engines, and creates an auth/SCIM/audit split-brain because Langfuse MIT lacks SCIM, project RBAC, and read-audit logs. Taktfab Cockpit remains the primary governance/SSO/audit control plane and links to Langfuse traces by `traceId`.
+- **Privacy & Poka-yoke:** All exported payloads pass through `redact()`, `observability.*` URLs are validated by `airgapViolations()` (`PY026`), and `pii`/`secret`-tainted runs default to metadata-only export.
+- **TokenRouter scope:** Do not turn `src/tokenrouter.ts` into a LiteLLM clone (coding CLIs use Anthropic `/v1/messages` or OpenAI `/v1/responses` + SSE + tool calls). Keep `TokenRouter` minimal for local/native calls; teams needing a full API proxy can run LiteLLM or Bifrost as an optional sidecar.
+
+---
+
+## D15 — One-click Team MVP: single-node Compose + GitHub PR + Slack first; replace custom wire clients before swarm scale · *Accepted 2026-12-02*
+
+**Decision.**
+1. **Ship a single-node One-Click Team Factory first** (extends D1 for teams of 3–15 engineers): one `taktfab` container (Cockpit + in-proc Foreman + SQLite WAL on a persistent volume) + Docker/smolvm bays, **GitHub PR creation/merge**, **Slack gate notifications**, and zero-friction `tfab init`. Boots in <5 seconds on a $20/mo VPS or team Mac mini.
+2. **Fix P0 security/correctness bugs immediately:** strip `sqlite://` in `Ledger.open()`, propagate real authenticated actor `a.by` (never hardcoded `"cockpit"`) into gate/andon/memory events, fix `PY015` commercial mode (`api:` / API-key auth), fix DinD bay path mapping & Docker `egress-allowlist` isolation, and gate/disable broken `src/saml.ts` until replaced.
+3. **Relax `dependencies: 0` for database & enterprise-auth crypto in Phase 2 (Multi-Worker Swarm):** Replace hand-rolled `src/pg.ts` (broken SCRAM/MD5 binary decoding, UTF-8 framing, no TLS/mutex) and `PgBackend` (whitespace mutation corrupting hash chains + stale RAM mirror) with Bun’s built-in `Bun.sql` (`BIGSERIAL` + `pg_advisory_xact_lock` + `LISTEN/NOTIFY` + Postgres `SKIP LOCKED` job queue, eliminating NATS from Compose). Replace hand-rolled `src/saml.ts` (broken X.509 SPKI import + hex-vs-base64 XML DSig) with OIDC-first or a vetted SAML library.
+
+**Why.** Codebase audit proved that multi-worker `PgBackend`, `PgClient`, `NatsQueue`, and `saml.ts` all have live protocol/correctness defects against real external servers, while the #1 team blocker (`README.md` known limits) is that `merge` only runs local `git merge` with no GitHub PR workflow. Shipping single-node SQLite WAL + GitHub PRs + Slack unblocks real teams in days instead of months.
+
+**Revisit when** teams exceed ~10 concurrent runs on one host or require HA multi-replica workers (Phase 2 Backlog).
+
+---
+
+## D16 — Monetization pivot: Paid Pilots + One-Click BYOC first; clean commercial `ee/` boundary for new org features · *Accepted 2026-12-02*
+
+**Decision.** Focus Months 1–3 on two high-signal revenue streams and defer four premature SKUs:
+- **Bet #1 (Month 0–3 cash & proof):** Fixed-fee **"Factory in a Week" team pilots (`$2,500–$5,000`)** deploying Taktfab + GitHub PRs + Slack gates (+ optional BYO Langfuse/OTLP) onto real team repos, converting to Founding Team licenses (`$299–$499/mo`).
+- **Bet #2 (Month 2–6 recurring):** **One-Click Team BYOC License (`$299–$999/mo` per factory or `$49/active operator seat`, `$299/mo` min)** deploying inside the team’s own VPC/VPS so code, secrets, and LLM keys never leave their infrastructure (optional single-tenant managed hosting for early teams that prefer hands-off).
+- **Deferred (do not build before 5–10 retaining teams):** Multi-tenant Managed Cloud microVM fleet (when launched, price per active seat + metered runner minutes, not per-bay alone to avoid queue gaming); Enterprise Compliance Pack (`$25k+/yr`, waits for real SAML/SCIM, WORM/SIEM, separation of duties `author !== approver`, and vendor SOC 2 Type II); Vertical Blueprints & Agency Partner Program (sell to agencies as pilot customers first, after scoping `agent/<role>/` memory per workspace).
+- **Killed as a standalone SKU:** Paid Community Fitness Index (`PRIOR_WEIGHT = 4` in `src/router.ts` means local repo history dominates after 4–10 runs). Keep the weekly Fitness Report as free distribution and bundle cold-start priors into paid Team tiers.
+- **Open-core boundary:** Do not retroactively relicense existing M4 code in Apache-2.0 `src/`. Build **new** commercial features in a separate commercial `ee/` / `taktfab-cloud` layer: hosted GitHub App & Slack/Teams interactive approval relay (zero customer ingress/webhook setup), multi-org/multi-client workspace isolation, managed secret broker + WORM/SIEM export, and automated BYOC lifecycle/upgrades.
+- **Commercial pitch:** For `commercial: true` teams, stop pitching consumer-subscription arbitrage (D5). Sell **sealed-test PR quality, learned model routing across API/local tiers, Slack-gated GitHub PRs, and auditability inside your own VPC**.
+
+Details and sprint plan: [business.md](business.md) and [team-oneclick-backlog.md](team-oneclick-backlog.md).

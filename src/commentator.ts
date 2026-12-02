@@ -5,6 +5,7 @@
 //                 model, so they arrive as memory PRs unless configured otherwise.
 // It reads only the ledger, never the code, and its output is only text. With
 // no local model reachable it falls back to a plain template, so nothing waits on it.
+import { isPublicUrl, urlHost } from "./airgap";
 import type { Config } from "./config";
 import type { LedgerEvent } from "./ledger";
 import type { RunState } from "./foreman";
@@ -41,8 +42,11 @@ export class OpenAICompat implements LocalModel {
   }
 }
 
-/** Only on loopback: the Commentator reads the ledger, which must not leave the machine. */
-const LOOPBACK = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/;
+/** Loopback, LAN, or internal service host over HTTP(S): the ledger must never go to a public host. */
+export function isLocalEndpoint(url: string): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  return Boolean(urlHost(url)) && !isPublicUrl(url);
+}
 
 /**
  * The Commentator's model: `commentator.model` and `commentator.endpoint`, or else the
@@ -56,7 +60,7 @@ export async function findLocalModel(cfg: Config): Promise<{ model?: LocalModel;
   const entry = local.find((l) => prefer.includes(l.name)) ?? local[0];
   const endpoint: string | undefined = raw.commentator?.endpoint ?? entry?.endpoint;
   if (!endpoint) return { why: "no local model is configured (providers.local)" };
-  if (!LOOPBACK.test(endpoint)) return { why: `${endpoint} is not on this machine; the Commentator only uses a local model` };
+  if (!isLocalEndpoint(endpoint)) return { why: `${endpoint} is not on this machine; the Commentator only uses a local model` };
   const wanted: string[] = raw.commentator?.model ? [raw.commentator.model] : (entry?.models ?? []).map(String);
   let have: string[] = [];
   try {

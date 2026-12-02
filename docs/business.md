@@ -42,37 +42,41 @@ Three things protect you more than the license does:
 
 ---
 
-## 3. Revenue streams, ranked for a solo founder
+## 3. Revenue streams, ranked for a solo founder (Updated 2026-12-02 · D16)
 
-### 3.1 Phase A (months 0–6): cash and learning
-1. **Founding-member Pro**, a discounted annual plan sold to early fans before every feature exists. It validates willingness to pay.
-2. **"Factory setup" services:** paid installs and custom roles for small agencies and startups. The margin is low, but it gives you **cash, testimonials, and real requirements**. Stop once Pro grows.
+> **Adversarial review update (D15/D16):** Pivoting the initial commercial wedge from `$29/mo` solo builders to a **One-Click Software Factory for Teams** raises ACV 10–30× and turns stack integration complexity (Cockpit + bays + GitHub PRs + Slack + optional Langfuse OSS) into a defensible product. Months 0–3 focus strictly on **two bets**; everything else is deferred until 5–10 paying teams retain.
 
-### 3.2 Phase B (months 6–18): the product business
+### 3.1 Phase A (months 0–3): the two bets to first revenue
+1. **Bet #1 — "Factory in a Week" Paid Pilots (`$2,500–$5,000` fixed fee) → Founding Team (`$299–$499/mo`):**
+   - Scope strictly to the core PR machine: single-node Taktfab Docker Compose + GitHub PR workflow + Slack gate notifications + optional BYO OTLP/Langfuse push (do **not** bundle heavy 6-container Langfuse v3 unless the customer runs ≥16 GB RAM and explicitly asks for `--profile langfuse`).
+   - Run a measured 30-day pilot on 2–3 real repos tracking cost/merged PR, seal-tamper catches, and review time. Converts into Founding Team recurring revenue and funds Phase 2 hardening.
+2. **Bet #2 — One-Click Team BYOC License (`$299–$999/mo` per factory, or `$49/active operator seat`, `$299/mo` minimum):**
+   - One-click deploy into the customer’s own VPC/VPS (Docker Compose / Terraform / Coolify / Railway / AWS Marketplace). Source code, secrets, and LLM API keys never leave their infrastructure — eliminating multi-month SaaS security reviews and keeping gross margins near 95%+.
+   - For early teams demanding "managed," provision a single-tenant Fly/Hetzner/Railway box manually before building multi-tenant SaaS infrastructure.
 
-| Tier | Price (initial hypothesis) | Who | What's included |
+### 3.2 Phase B (months 4–12): scaling the team product
+
+| Tier | Price (hypothesis) | Who | What's included |
 |---|---|---|---|
-| **Community** | Free, OSS | Everyone | Full local factory: all roles, sandboxes, router, ledger, memory, cockpit on localhost |
-| **Pro** | ~$29/mo (or $290/yr) | Solo builders | Cockpit reachable from anywhere + **mobile approvals**, encrypted cloud backup/sync of ledger and memory, **Community Fitness Index** priors, curated Patch Pilot feeds, premium skill packs, managed burst runners (usage-billed) |
-| **Team** | ~$39/user/mo | 2–50 people | Shared factory, roles and permissions, shared memory, approval routing, Slack/Teams, Postgres/NATS swarm mode |
-| **Enterprise** | Custom (typically $20k+/yr) | Regulated or large companies | SSO/SAML/SCIM, audit export, policy packs (SOC 2/ISO/HIPAA mappings), air-gapped/local-only mode, data-residency routing, Patch Pilot SLA, support |
-| **Runners** | Usage (per vCPU-second, with markup) | Any paid tier | Hosted microVM capacity for burst or overnight runs |
+| **Community** | Free, Apache-2.0 | Solo builders & OSS self-hosters | Full single-factory core in `src/`: all roles, sandboxes, router, ledger, memory, local/single-node cockpit, OTLP/Langfuse push |
+| **Team (BYOC / Cloud)** | **`$49/active operator/mo`** (`$299/mo` min) | 3–50 person engineering teams | One-click BYOC installer & auto-upgrades, **hosted GitHub App + Slack/Teams interactive approval relay** (no customer ingress/app registration), shared project graph, Replay Bench CI, cold-start Fitness priors, optional `--profile langfuse` stack |
+| **Burst Runners** | Usage (per microVM-minute, 40–60% margin) | Any Team/Enterprise tier | Managed ephemeral microVM bays with warm build caches and anti-slopsquatting package mirrors |
+| **Enterprise** *(post-PMF)* | Custom (`$25k+/yr`) | Regulated or multi-org companies | Multi-org workspace isolation (agencies/business units), vetted SAML/SCIM + Postgres RBAC, **separation of duties** (`author !== approver`), WORM/SIEM streaming (S3 Object Lock, Datadog, Splunk), managed short-lived secret broker, Patch Pilot SLA, vendor SOC 2 Type II |
 
-**Pricing logic.** Competitor anchors, from third-party sources (2026, check before launch): Cursor Pro $20, Pro+ $60, Ultra $200, Teams $40/user; Devin Pro $20, Max $200, Teams $80 + $40/seat. Taktfab is **BYO models**: users already pay vendors for tokens and subscriptions, so we charge for *orchestration and outcomes*, not compute.
-- The headline pitch: "**$29 to make the $20–$200/month you already spend go 3× further.**"
-- **Don't resell tokens** as a core business. The margin is thin, the terms risk is real, and it puts us in competition with OpenRouter.
+**Pricing & packaging guardrails (from adversarial review):**
+- **Price per active operator/committer (+ metered runner minutes), NOT per-bay alone:** Pure per-bay pricing invites 15-person teams to queue behind 1–2 bays for `$199/mo`. Keep human viewers/approvers frictionless while tying base price to active contributors/workspaces.
+- **Clean open-core boundary (never claw back Apache-2.0):** Existing M4 code in `src/` stays Apache-2.0. Build **new** commercial features in a separate `ee/` / `taktfab-cloud` layer (hosted GitHub/Slack relay, multi-org isolation, secret broker, WORM/SIEM export, BYOC lifecycle operator).
+- **Commercial ToS honesty (D5):** For `commercial: true` teams, **do not** pitch consumer-subscription arbitrage. The team headline pitch is: ***"Sealed-test AI PRs, Slack-gated merges, and learned model routing (Haiku/Sonnet/local vs frontier everywhere) — deployed in your own VPC in one click."***
+- **Don't resell raw LLM tokens** as a core business (thin margin, ToS risk, fights OpenRouter), and **don't white-label Langfuse** (credit MIT Langfuse OSS visibly as an optional companion).
 
 ### 3.3 The data network effect: the Community Fitness Index
-This is the most defensible asset in the plan.
-- Users who **opt in** share **anonymized, aggregate outcome statistics** from their Fitness Ledger, for example "harness X + model Y, task type 'Python refactor', medium size: 71% accepted, $0.42 median." **No code, prompts, or repo names are shared.** Enforce k-anonymity (only publish buckets with ≥ k contributors) and document it publicly.
-- **Free and public:** a weekly **"Real-World Model Fitness Report"**, a living leaderboard of how models perform on *real* work rather than benchmarks. It is a marketing engine that brings people back every week.
-- **Pro:** the full granular priors feed into your router, so a new install routes well **from day one** instead of needing weeks of its own data.
-- The more users there are, the better the routing gets, which attracts more users. A fork starts with zero data.
+- Users who **opt in** share **anonymized, aggregate outcome statistics** from their Fitness Ledger (e.g., "harness X + model Y, task type 'Python refactor', medium size: 71% accepted, $0.42 median"). **No code, prompts, or repo names are shared.** Enforce k-anonymity (≥ k contributors per bucket).
+- **Distribution engine, NOT a standalone paid SKU:** Because local repo history overtakes global priors after ~4–10 runs (`PRIOR_WEIGHT = 4` in `src/router.ts`), teams will not buy priors as a standalone `$200/mo` subscription. Instead, publish the weekly **"Real-World Model Fitness Report"** free for viral developer distribution, and bundle granular cold-start priors into Team tiers as a retention perk.
 
-### 3.4 Phase C (18+ months)
-- A **marketplace** for roles, skills, policy packs, and integrations, with a 20–30% revenue share.
-- **Certified partners**: agencies that build products *with* Taktfab and get listed.
-- **OEM / white-label** licensing for IDE vendors and platforms that want a factory inside their product.
+### 3.4 Deferred to Phase C (12+ months, post-PMF)
+- **Vertical Factory Blueprints** (Fintech, Legacy Modernization, CVE Factory) — only package after 5+ teams retain on the core PR loop.
+- **Agency / Consultancy Multi-Factory Program** — sell to dev shops as pilot customers in Phase A first; launch a partner program only after workspace-scoped memory isolation (fixing cross-project `agent/<role>/` sharing) ships in `ee/`.
+- **Marketplace** for community roles, skills, and integrations (20–30% rev share) & **OEM / white-label** licensing.
 
 ---
 

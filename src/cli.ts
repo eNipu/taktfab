@@ -52,7 +52,8 @@ Usage:
   tfab memory pending | accept <id> | reject <id>     memory PRs
   tfab memory forget <id> [reason]
   tfab memory reindex               rebuild the memory index (Mem0) from the git repo
-  tfab up [--port 7070]             live cockpit on http://127.0.0.1:7070 (Gemba floor at /)
+  tfab up [--host 127.0.0.1] [--port 7070]
+                                    live cockpit (Gemba floor at /)
   tfab bench [--last N] [--against arm] [--json]
                                     replay bench: the last N merged runs as eval cases;
                                     --against replays them with a challenger and promotes it if it wins
@@ -119,7 +120,12 @@ const C = {
 async function open(flags: Record<string, string | true>, withCommentator = false) {
   const cfg = loadConfig(typeof flags.config === "string" ? flags.config : "factory.yaml");
   if (typeof flags.driver === "string") cfg.driver = flags.driver as Driver;
-  const ledger = await Ledger.open(cfg.storeUrl);
+  const sqliteMatch = /^sqlite:\/\/(.+)$/i.exec(cfg.storeUrl);
+  const sqliteTarget = sqliteMatch?.[1];
+  const store = sqliteTarget && sqliteTarget.trim() && sqliteTarget !== ":memory:"
+    ? (cfg.storeUrl.startsWith("sqlite://") ? cfg.ledgerPath : resolve(cfg.baseDir, sqliteTarget))
+    : cfg.storeUrl;
+  const ledger = await Ledger.open(store);
   const commentator = new Commentator(withCommentator ? (await findLocalModel(cfg)).model : undefined);
   const foreman = new Foreman(ledger, cfg, { commentator });
   const growth = cfg.growth.enabled
@@ -402,18 +408,22 @@ async function main() {
   }
 
   if (cmd === "ledger") {
-    if (flags.verify) {
-      const v = ledger.verify();
-      console.log(v.ok ? `audit chain verified · ${v.count} events` : C.sig(`audit chain BROKEN at event ${v.brokenAt}`));
-      if (!v.ok) process.exitCode = 1;
+    try {
+      if (flags.verify) {
+        const v = ledger.verify();
+        console.log(v.ok ? `audit chain verified · ${v.count} events` : C.sig(`audit chain BROKEN at event ${v.brokenAt}`));
+        if (!v.ok) process.exitCode = 1;
+        return;
+      }
+      const evs = ledger.events(typeof flags.run === "string" ? flags.run : undefined);
+      if (flags.jsonl) { for (const e of evs) console.log(JSON.stringify(e)); return; }
+      for (const e of evs) {
+        console.log(`${C.dim(String(e.seq).padStart(4))} ${C.dim(e.ts.slice(11, 19))} ${e.run.padEnd(14)} ${e.type.padEnd(16)} ${C.dim(JSON.stringify(e.data).slice(0, 110))}`);
+      }
       return;
+    } finally {
+      ledger.close();
     }
-    const evs = ledger.events(typeof flags.run === "string" ? flags.run : undefined);
-    if (flags.jsonl) { for (const e of evs) console.log(JSON.stringify(e)); return; }
-    for (const e of evs) {
-      console.log(`${C.dim(String(e.seq).padStart(4))} ${C.dim(e.ts.slice(11, 19))} ${e.run.padEnd(14)} ${e.type.padEnd(16)} ${C.dim(JSON.stringify(e.data).slice(0, 110))}`);
-    }
-    return;
   }
 
   if (cmd === "mcp") {
@@ -736,9 +746,10 @@ async function main() {
   }
 
   if (cmd === "up") {
-    const port = Number(typeof flags.port === "string" ? flags.port : 7070);
+    const host = typeof flags.host === "string" ? flags.host : cfg.server.host;
+    const port = Number(typeof flags.port === "string" ? flags.port : cfg.server.port);
     for (const f of lintConfig(cfg)) console.log(`${f.level === "error" ? C.sig("error") : C.dim("warn ")} ${f.id} ${C.dim(f.message)}`);
-    const srv = serve(foreman, cfg, port, commentator, growth);
+    const srv = serve(foreman, cfg, port, commentator, growth, host);
     console.log(`${C.bold("taktfab cockpit")} → http://${srv.hostname}:${srv.port}  ${C.dim(`(driver ${cfg.driver} · ledger ${cfg.ledgerPath})`)}`);
     if (cfg.auth.tokens.length) console.log(C.dim(`auth: ${cfg.auth.tokens.map((t) => `${t.name}:${t.role}`).join(", ")} — open with #token=<token> in the URL (roles: viewer < approver < admin)`));
     return;

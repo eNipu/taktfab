@@ -51,22 +51,37 @@ export interface Harness {
   id: string;
   family: string;
   model?: string;
+  /** True when the harness is configured for API-key / enterprise-seat commercial use (e.g. `api:` model prefix or `auth_mode`). */
+  apiKeyMode?: boolean;
+  /** Original model specifier before stripping `api:` (preserved for router/cascade arm keys). */
+  rawModel?: string;
   available(): Promise<boolean>;
   run(task: HarnessTask): Promise<HarnessResult>;
 }
 
 const VENDOR: Record<string, string> = { "claude-code": "anthropic", "claude-acp": "anthropic", codex: "openai", "codex-acp": "openai", "gemini-cli": "google" };
 
+export function stripApiPrefix(model?: string): { model?: string; apiKeyMode: boolean } {
+  if (!model) return { model: undefined, apiKeyMode: false };
+  if (model.startsWith("api:")) {
+    const rest = model.slice(4);
+    return { model: rest || undefined, apiKeyMode: true };
+  }
+  return { model, apiKeyMode: false };
+}
+
 export function familyOf(harness: string, model?: string): string {
   if (harness.startsWith("scripted:")) return harness.split(":")[2] ?? "scripted";
+  if (harness.includes("@") && !model) ({ harness, model } = parseArm(harness));
+  const cleanModel = stripApiPrefix(model).model;
   const vendor = VENDOR[harness];
   if (vendor) {
     // A vendor CLI can be pointed at another family's model (Codex at a local
     // Qwen, say); trust the model name when it names a family.
-    const f = model ? modelFamily(model.toLowerCase()) : undefined;
+    const f = cleanModel ? modelFamily(cleanModel.toLowerCase()) : undefined;
     return f ?? vendor;
   }
-  const m = (model ?? harness.split(":").slice(1).join(":")).toLowerCase();
+  const m = (cleanModel ?? stripApiPrefix(harness.split(":").slice(1).join(":")).model ?? "").toLowerCase();
   return modelFamily(m) ?? (m || "unknown");
 }
 
@@ -301,17 +316,30 @@ export function parseArm(arm: string): { harness: string; model?: string } {
   return at > 0 ? { harness: arm.slice(0, at), model: arm.slice(at + 1) } : { harness: arm };
 }
 
-export function makeHarness(spec: string, model?: string): Harness {
-  if (spec.includes("@") && !model) ({ harness: spec, model } = parseArm(spec));
+export function makeHarness(spec: string, model?: string, authMode?: "subscription" | "api_key" | "enterprise_seat"): Harness {
+  if (spec.includes("@")) {
+    const parsed = parseArm(spec);
+    spec = parsed.harness;
+    if (model === undefined) model = parsed.model;
+  }
+  const stripped = stripApiPrefix(model);
+  const apiKeyMode = stripped.apiKeyMode || authMode === "api_key" || authMode === "enterprise_seat";
+  const rawModel = stripped.apiKeyMode ? model : stripped.model;
+  const cleanModel = stripped.model;
+  const attach = (h: Harness): Harness => {
+    if (apiKeyMode) h.apiKeyMode = true;
+    if (rawModel !== undefined) h.rawModel = rawModel;
+    return h;
+  };
   if (spec.startsWith("scripted:")) {
     const h = scripted.get(spec);
     if (!h) throw new Error(`scripted harness "${spec}" is not registered`);
     return h;
   }
-  if (spec === "claude-code") return new ClaudeCode(model);
-  if (spec === "codex") return new Codex(model);
-  if (ACP_AGENTS[spec]) return new AcpHarness(ACP_AGENTS[spec], model);
-  if (spec === "opencode" || spec.startsWith("opencode:")) return new OpenCode(model ?? (spec.split(":").slice(1).join(":") || undefined));
-  if (spec === "native" || spec.startsWith("native:")) return new Native(model ?? (spec.split(":").slice(1).join(":") || undefined));
+  if (spec === "claude-code") return attach(new ClaudeCode(cleanModel));
+  if (spec === "codex") return attach(new Codex(cleanModel));
+  if (ACP_AGENTS[spec]) return attach(new AcpHarness(ACP_AGENTS[spec], cleanModel));
+  if (spec === "opencode" || spec.startsWith("opencode:")) return attach(new OpenCode(cleanModel ?? stripApiPrefix(spec.split(":").slice(1).join(":") || undefined).model));
+  if (spec === "native" || spec.startsWith("native:")) return attach(new Native(cleanModel ?? stripApiPrefix(spec.split(":").slice(1).join(":") || undefined).model));
   throw new Error(`unknown harness "${spec}" (supported: claude-code, claude-acp, codex, codex-acp, gemini-cli, opencode[:model], native:<model>, scripted:<name>)`);
 }

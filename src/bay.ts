@@ -207,7 +207,7 @@ export async function createBay(o: BayOpts): Promise<Bay> {
   const running = (await sh([cli, "inspect", name], { timeoutMs: 8000 })).code === 0;
   if (!running) {
     const args = [cli, "run", "-d", "--name", name];
-    if (cli === "docker" && (o.network ?? "none") === "none") args.push("--network", "none");
+    if (cli === "docker") args.push(...dockerNetArgs(o.network));
     args.push("-v", `${path}:/work`, o.image ?? "oven/bun:1", "sleep", "infinity");
     const r = await sh(args, { timeoutMs: 180_000 });
     if (r.code !== 0) throw new Error(`could not start ${o.driver} bay: ${r.stderr.trim()}`);
@@ -221,6 +221,11 @@ export async function createBay(o: BayOpts): Promise<Bay> {
       removeBay(path);
     },
   };
+}
+
+/** Docker network flags: "open" uses default networking; anything else (including egress-allowlist) fails closed to --network none. */
+export function dockerNetArgs(network?: string): string[] {
+  return network === "open" ? [] : ["--network", "none"];
 }
 
 /** smolvm network flags: "open" is any host, "egress-allowlist" only the hostnames given, anything else none. */
