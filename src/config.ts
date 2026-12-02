@@ -2,6 +2,7 @@
 // so later milestones can read them without breaking M0.
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import type { PartialDispatchTiers } from "./dispatcher";
 import type { MemoryConfig } from "./memory";
 import type { Upstream } from "./mcp-gateway";
 import type { PoolConfig } from "./quota";
@@ -195,6 +196,10 @@ export interface Config {
   queue: { driver: "inproc" | "nats"; url: string };
   /** Cockpit HTTP server bind address. */
   server: { host: string; port: number };
+  /** Commit policy: when noSignature is true, enforce unsigned commits with zero AI/model trailers. */
+  commits: { noSignature: boolean };
+  /** Autopilot outer loop: complexity tier routing table + circuit breaker threshold. */
+  autopilot: { maxConsecutiveFailures: number; tiers?: PartialDispatchTiers };
   retries: number;
   roles: Record<string, RoleConfig>;
   reactions: Array<{ when: string; where?: string; do: string; locked?: boolean }>;
@@ -291,6 +296,8 @@ export function normalize(raw: any, baseDir: string): Config {
     auth: authConfig(raw),
     queue: queueConfig(raw),
     server: { host: String(raw.server?.host ?? "127.0.0.1"), port: Number(raw.server?.port ?? 7070) },
+    commits: { noSignature: raw.commits?.no_signature === true },
+    autopilot: autopilotConfig(raw),
     retries: Number(raw.verify?.retries ?? 2),
     roles,
     reactions: Array.isArray(raw.reactions) ? raw.reactions : [],
@@ -493,6 +500,28 @@ function memoryIndex(m: any): { index?: MemoryConfig["index"] } {
   const url = String(m.index?.url ?? m.mem0?.url ?? (kind === "cognee" ? "http://127.0.0.1:8000" : "http://127.0.0.1:8888"));
   const secret = (v: unknown) => (typeof v === "string" && v.startsWith("env:") ? process.env[v.slice(4)] : v === undefined ? undefined : String(v));
   return { index: { kind, url, apiKey: secret(m.index?.api_key ?? m.mem0?.api_key), user: m.index?.user, password: secret(m.index?.password) } };
+}
+
+function autopilotConfig(raw: any): Config["autopilot"] {
+  const a = raw.autopilot ?? {};
+  const tiers: PartialDispatchTiers = {};
+  for (const k of [0, 1, 2] as const) {
+    const t = a.tiers?.[k] ?? a.tiers?.[String(k)] ?? a.tiers?.[k === 0 ? "easy" : k === 1 ? "standard" : "complex"];
+    if (t && typeof t === "object") {
+      tiers[k] = {
+        ...(t.planner ? { planner: String(t.planner) } : {}),
+        ...(t.tester ? { tester: String(t.tester) } : {}),
+        ...(t.builder ? { builder: String(t.builder) } : {}),
+        ...(t.verifier ? { verifier: String(t.verifier) } : {}),
+        ...(t.fallback_tester || t.fallbackTester ? { fallbackTester: String(t.fallback_tester ?? t.fallbackTester) } : {}),
+      };
+    }
+  }
+  const n = Number(a.max_consecutive_failures ?? 2);
+  return {
+    maxConsecutiveFailures: Number.isFinite(n) && n >= 1 ? Math.floor(n) : 2,
+    ...(Object.keys(tiers).length ? { tiers } : {}),
+  };
 }
 
 function parseDuration(s: string | number): number {

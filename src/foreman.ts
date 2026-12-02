@@ -3,6 +3,7 @@
 // LLMs only do the work *inside* seal and build. Every transition is an
 // event in the ledger, so a run resumes exactly where it stopped.
 import { agentWrap, createBay, removeBay, reopenBay, type Bay } from "./bay";
+import { commitArgs, mergeArgs, NO_SIGNATURE_RULE, verifyCommitClean, verifyCommitRange } from "./commit-policy";
 import type { Config, OpsTargetConfig } from "./config";
 import { deployWithCanary, deployerAvailable, execRunbook, makeDeployer, type Deployer, type Probe, type RateProbe } from "./ops";
 import { armKey, classify, fitnessRows } from "./fitness";
@@ -488,6 +489,9 @@ export class Foreman {
 
   private async bayStep(s: RunState): Promise<StepResult> {
     const bay = await this.getBay(s);
+    if (this.cfg.commits.noSignature) {
+      await git(["config", "--local", "commit.gpgsign", "false"], bay.workdir);
+    }
     if (!bay.isolated) this.ledger.append(s.id, "poka.warning", { id: "PY016", message: `bay ${bay.id} uses the local driver: no sandbox isolation` });
     return { path: bay.workdir, branch: bay.branch, driver: bay.driver, isolated: bay.isolated };
   }
@@ -497,7 +501,7 @@ export class Foreman {
     if (spend) return spend;
     const bay = await this.getBay(s);
     const tester = this.harnessFor("tester", s.spec, s.done.kit?.routes);
-    const prompt = testerPrompt(s);
+    const prompt = testerPrompt(s, this.cfg.commits.noSignature);
     const r = await this.runAgent(s, "tester", tester, prompt, bay.workdir, 1);
     if (!r.ok) throw new Error(`tester failed: ${r.summary}`);
 
@@ -515,7 +519,7 @@ export class Foreman {
     const manifest = sealFiles(bay.workdir, files);
     await gitOk(["add", "--", s.spec.testDir], bay.workdir);
     if ((await git(["diff", "--cached", "--quiet"], bay.workdir)).code !== 0) {
-      await gitOk(["commit", "-m", `taktfab(tester): sealed acceptance tests for "${s.spec.goal.slice(0, 60)}"`], bay.workdir);
+      await gitOk(commitArgs(`taktfab(tester): sealed acceptance tests for "${s.spec.goal.slice(0, 60)}"`, this.cfg.commits.noSignature), bay.workdir);
     }
     const seal = sealHash(manifest);
     this.ledger.append(s.id, "seal.created", { files, seal });
@@ -536,7 +540,7 @@ export class Foreman {
         tried.push(armKey(builder.id, builder.rawModel ?? builder.model));
         builder = (await this.escalate(s, builder, tried, attempt)) ?? builder;
       }
-      const prompt = builderPrompt(s, notes);
+      const prompt = builderPrompt(s, notes, this.cfg.commits.noSignature);
       const r = await this.runAgent(s, "builder", builder, prompt, bay.workdir, attempt);
 
       const broken = checkSeal(bay.workdir, manifest);
@@ -558,7 +562,7 @@ export class Foreman {
         await gitOk(["add", "-A"], bay.workdir);
         let commit = "";
         if ((await git(["diff", "--cached", "--quiet"], bay.workdir)).code !== 0) {
-          await gitOk(["commit", "-m", `taktfab(builder): ${s.spec.goal.slice(0, 72)}`], bay.workdir);
+          await gitOk(commitArgs(`taktfab(builder): ${s.spec.goal.slice(0, 72)}`, this.cfg.commits.noSignature), bay.workdir);
           commit = await gitOk(["rev-parse", "HEAD"], bay.workdir);
         }
         await this.recordKitUsage(s, bay.workdir);
@@ -723,12 +727,27 @@ export class Foreman {
     // Bring the run's branch home from the bay clone, then merge it.
     const bayPath = this.bays.get(s.id)?.workdir ?? s.done.bay?.path;
     if (bayPath && existsSync(bayPath)) await gitOk(["fetch", "--quiet", bayPath, `+${branch}:${branch}`], repo);
-    const m = await git(["merge", "--no-ff", "-m", `taktfab: ${s.spec.goal.slice(0, 72)} (${s.id})`, branch], repo);
+    if (this.cfg.commits.noSignature) {
+      const rangeCheck = await verifyCommitRange(repo, `${s.base}..${branch}`);
+      if (!rangeCheck.ok) {
+        this.ledger.append(s.id, "commit.verified", { branch, ok: false, checked: rangeCheck.checked, violations: rangeCheck.violations });
+        throw new Error(`commit signature policy violated on branch ${branch} before merge: ${rangeCheck.violations.join("; ")}`);
+      }
+    }
+    const m = await git(mergeArgs(`taktfab: ${s.spec.goal.slice(0, 72)} (${s.id})`, branch, this.cfg.commits.noSignature), repo);
     if (m.code !== 0) {
       await git(["merge", "--abort"], repo);
       throw new Error(`merge conflict on ${branch}; the branch is kept for a human: ${tail(m.stdout + m.stderr, 400)}`);
     }
     const commit = await gitOk(["rev-parse", "HEAD"], repo);
+    if (this.cfg.commits.noSignature) {
+      const check = await verifyCommitClean(repo, commit);
+      this.ledger.append(s.id, "commit.verified", { commit, ok: check.ok, sigStatus: check.sigStatus, violations: check.violations });
+      if (!check.ok) {
+        await git(["reset", "--hard", "ORIG_HEAD"], repo);
+        throw new Error(`commit signature policy violated on ${commit.slice(0, 10)} (merge rolled back): ${check.violations.join("; ")}`);
+      }
+    }
     const bay = this.bays.get(s.id);
     if (bay) { await bay.destroy(); this.bays.delete(s.id); }
     else if (s.done.bay?.path) removeBay(s.done.bay.path);
@@ -864,7 +883,7 @@ export class Foreman {
       if (!arm) throw new Error(`role ${role} is routed by the ledger but the kit step chose no harness`);
       return makeHarness(arm, undefined, rc?.authMode);
     }
-    return makeHarness(spec[role] ?? rc?.harness ?? (role === "tester" ? "codex" : "claude-code"), rc?.model, rc?.authMode);
+    return makeHarness(spec[role] ?? rc?.harness ?? (role === "tester" ? "codex" : "claude-code"), spec[role] ? undefined : rc?.model, rc?.authMode);
   }
 
   /** Spend for today (in the factory's time zone) against the daily limit, raises included. */
@@ -1014,7 +1033,7 @@ function context(s: RunState, role: Role): string {
     + (m ? `\n\nWhat the factory remembers from earlier runs (id · scope · trust; "model" memories may be wrong, so check them against the code):\n${m}` : "");
 }
 
-export function testerPrompt(s: RunState): string {
+export function testerPrompt(s: RunState, noSignature = false): string {
   return `You are the TESTER in a software factory. Write acceptance tests that define "done" for this goal, before anyone implements it.
 
 Goal: ${s.spec.goal}
@@ -1023,10 +1042,10 @@ Rules:
 - Write test files ONLY inside \`${s.spec.testDir}/\`. Do not create or change any file outside it. Do not implement the feature.
 - The tests run with \`${s.spec.testCmd}\` and must fail until the feature exists.
 - Keep them small, deterministic and fast. Cover the main behaviour and one or two edge cases.
-- After the build starts, these files are sealed: nobody can change them.${context(s, "tester")}`;
+- After the build starts, these files are sealed: nobody can change them.${noSignature ? `\n\n${NO_SIGNATURE_RULE}` : ""}${context(s, "tester")}`;
 }
 
-export function builderPrompt(s: RunState, notes: string): string {
+export function builderPrompt(s: RunState, notes: string, noSignature = false): string {
   return `You are the BUILDER in a software factory.
 
 Goal: ${s.spec.goal}
@@ -1034,7 +1053,7 @@ Goal: ${s.spec.goal}
 Make the sealed acceptance tests in \`${s.spec.testDir}/\` pass.
 - The files in \`${s.spec.testDir}/\` are SEALED. Changing, deleting or renaming any of them fails the run immediately.
 - Change only what the goal needs. Do not add dependencies unless the goal requires it.
-- Verification runs \`${s.spec.testCmd}\` in a sandbox after you finish.${notes ? `\n\nThe previous attempt failed verification. Output:\n\`\`\`\n${notes}\n\`\`\`` : ""}${context(s, "builder")}`;
+- Verification runs \`${s.spec.testCmd}\` in a sandbox after you finish.${noSignature ? `\n\n${NO_SIGNATURE_RULE}` : ""}${notes ? `\n\nThe previous attempt failed verification. Output:\n\`\`\`\n${notes}\n\`\`\`` : ""}${context(s, "builder")}`;
 }
 
 // ---------- git helpers ----------

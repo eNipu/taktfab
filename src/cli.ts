@@ -94,6 +94,16 @@ Usage:
   tfab lint [--pack soc2,iso27001,hipaa]
                                     Poka-yoke lint of factory.yaml + compliance policy packs
                                     (policy_packs in factory.yaml are always linted)
+  tfab dispatch "<goal>" [--repo .] [--scope a,b] [--test cmd] [--tests dir] [--env dev|staging|prod] [--tier 0|1|2] [--json]
+                                    Central complexity dispatcher: score 0..100, choose cheap/mid/frontier
+                                    model tier and upward escalation cascade
+  tfab commit-check [--repo .] [--rev HEAD|base..head] [--json]
+                                    verify commit(s) are unsigned (%G?=N) and free of AI/model trailers
+  tfab autopilot install [--repo ../OtherRepo] [--no-agents] [--no-backlog] [--force] [--json]
+                                    install the 3-layer zero-signature commit guard (.githooks/commit-msg,
+                                    AGENTS.md rule, .taktfab/autopilot.json) into any repository
+  tfab autopilot [--repo ../OtherRepo] [--backlog file] [--max N] [--dry] [--allow-signature] [--json]
+                                    run the autonomous complexity-routed loop over a repo's backlog
 
 Global flags: --config <factory.yaml> --driver local|docker|apple-container|smolvm|kata`;
 
@@ -272,6 +282,42 @@ async function main() {
     if (!f.length) return console.log("Poka-yoke: no findings.");
     for (const x of f) console.log(`${x.level === "error" ? C.sig("error") : "warn "} ${x.id}  ${x.message}`);
     if (f.some((x) => x.level === "error")) process.exitCode = 1;
+    return;
+  }
+
+  // Standalone repo commands that do NOT need a local ledger (never create a stray .taktfab/ledger.db in CWD)
+  if (cmd === "commit-check") {
+    const { verifyCommitClean, verifyCommitRange } = await import("./commit-policy");
+    const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+    const rev = typeof flags.rev === "string" ? flags.rev : "HEAD";
+    if (rev.includes("..")) {
+      const r = await verifyCommitRange(repo, rev);
+      if (flags.json) { console.log(JSON.stringify(r, null, 2)); if (!r.ok) process.exitCode = 1; return; }
+      console.log(r.ok
+        ? `${C.bold("commit range clean")} · ${rev} · ${r.checked} commit(s) verified`
+        : C.sig(`commit policy VIOLATED in ${rev}:\n  - ${r.violations.join("\n  - ")}`));
+      if (!r.ok) process.exitCode = 1;
+      return;
+    }
+    const r = await verifyCommitClean(repo, rev);
+    if (flags.json) { console.log(JSON.stringify(r, null, 2)); if (!r.ok) process.exitCode = 1; return; }
+    console.log(r.ok
+      ? `${C.bold("commit clean")} · ${r.rev.slice(0, 10)} · sig=${r.sigStatus} · "${r.subject}"`
+      : C.sig(`commit policy VIOLATED (${r.rev.slice(0, 10)}):\n  - ${r.violations.join("\n  - ")}`));
+    if (!r.ok) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === "autopilot" && pos[1] === "install") {
+    const { installRepoGuard } = await import("./commit-policy");
+    const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+    const r = await installRepoGuard(repo, { updateAgentsMd: !flags["no-agents"], createBacklog: !flags["no-backlog"], force: !!flags.force });
+    if (flags.json) return console.log(JSON.stringify(r, null, 2));
+    console.log(`${C.bold("autopilot guard installed")} → ${r.repo}`);
+    console.log(`  hook:     ${r.hookFile} (core.hooksPath=.githooks · commit.gpgsign=false)`);
+    if (r.agentsFile) console.log(`  AGENTS:   ${r.agentsFile} (${r.agentsUpdated ? "updated" : "already present"})`);
+    if (r.backlogFile) console.log(`  backlog:  ${r.backlogFile} (detected test: "${r.detectedTest.testCmd}" in ${r.detectedTest.testDir}/)`);
+    console.log(C.dim(`  next:     commit .githooks/ AGENTS.md .gitignore in ${r.repo}, edit .taktfab/autopilot.json, then run \`tfab autopilot --repo ${r.repo}\``));
     return;
   }
 
@@ -743,6 +789,67 @@ async function main() {
     }
     console.error("usage: tfab audit export [--out dir] | tfab audit verify <dir>");
     process.exit(2);
+  }
+
+  if (cmd === "dispatch") {
+    const goal = pos.slice(1).join(" ").trim();
+    if (!goal) { ledger.close(); console.error('usage: tfab dispatch "<goal>" [--scope a,b] [--test cmd] [--tests dir] [--env dev|staging|prod] [--tier 0|1|2] [--json]'); process.exit(2); }
+    const { dispatchTask } = await import("./dispatcher");
+    const scope = typeof flags.scope === "string" ? flags.scope.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    const forceTier = typeof flags.tier === "string" && ["0", "1", "2"].includes(flags.tier) ? (Number(flags.tier) as 0 | 1 | 2) : undefined;
+    const env = typeof flags.env === "string" && (flags.env === "staging" || flags.env === "prod") ? flags.env : "dev";
+    try {
+      const d = dispatchTask({
+        goal,
+        scope,
+        testCmd: typeof flags.test === "string" ? flags.test : undefined,
+        testDir: typeof flags.tests === "string" ? flags.tests : undefined,
+        env,
+        forceTier,
+        history: fitnessRows(ledger),
+        tiers: cfg.autopilot.tiers,
+        commercial: cfg.commercial,
+      });
+      if (flags.json) return console.log(JSON.stringify(d, null, 2));
+      console.log(`${C.bold(`tier ${d.assessment.tier} (${d.assessment.label})`)} · score ${d.assessment.score}/100 · bucket ${d.assessment.bucket} · max ${d.maxTargetFiles} file(s)`);
+      console.log(`  reasons:  ${d.assessment.reasons.join("; ")}`);
+      if (d.planner) console.log(`  planner:  ${d.planner}`);
+      console.log(`  tester:   ${d.tester}`);
+      console.log(`  builder:  ${d.builder}`);
+      console.log(`  verifier: ${d.verifier}`);
+      console.log(`  cascade:  ${d.escalationChain.map((e) => `T${e.tier}:${e.builder}`).join(" → ")}`);
+      return;
+    } finally { ledger.close(); }
+  }
+
+  if (cmd === "autopilot") {
+    const sub = pos[1];
+    if (sub && sub !== "run") {
+      ledger.close();
+      console.error(`unknown autopilot subcommand "${sub}" (expected: tfab autopilot [install|run] [--repo dir] [--backlog file])`);
+      process.exit(2);
+    }
+    const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+    const { runAutopilot } = await import("./autopilot");
+    const backlogPath = resolve(typeof flags.backlog === "string" ? flags.backlog : join(repo, ".taktfab", "autopilot.json"));
+    const maxTasks = typeof flags.max === "string" ? Number(flags.max) : undefined;
+    try {
+      const report = await runAutopilot(foreman, ledger, cfg, {
+        repo,
+        backlogPath,
+        maxTasks: Number.isFinite(maxTasks) && (maxTasks as number) > 0 ? maxTasks : undefined,
+        dryRun: !!flags.dry,
+        ...(flags["allow-signature"] ? { noSignature: false } : {}),
+      });
+      if (flags.json) { console.log(JSON.stringify(report, null, 2)); if (report.haltedByCircuitBreaker || report.haltedByAndon) process.exitCode = 1; return; }
+      const badge = report.haltedByAndon ? C.sig(" · HALTED (Andon)") : report.haltedByCircuitBreaker ? C.sig(" · HALTED (circuit breaker)") : "";
+      console.log(`${C.bold(report.dryRun ? "autopilot dry-run" : "autopilot")} · ${report.repo} · ${report.processed.length} task(s)${badge}`);
+      for (const t of report.processed) {
+        console.log(`  ${t.id.padEnd(6)} T${t.tier} (${String(t.score).padStart(2)}) ${t.status.padEnd(9)} builder=${t.builder} tester=${t.tester}${t.escalations ? ` esc=${t.escalations}` : ""}${t.commit ? ` ${t.commit.slice(0, 10)}` : ""}${t.error ? ` — ${t.error}` : ""}`);
+      }
+      if (report.haltedByCircuitBreaker || report.haltedByAndon) process.exitCode = 1;
+      return;
+    } finally { ledger.close(); }
   }
 
   if (cmd === "up") {
