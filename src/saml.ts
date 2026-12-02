@@ -11,6 +11,20 @@ import type { SamlConfig } from "./config";
 
 export type Role = "viewer" | "approver" | "admin";
 
+/** SAML 2.0 SP is experimental and disabled by default (no exc-c14n / XPath / XSW defenses). */
+export function samlEnabled(): boolean {
+  return process.env.TFAB_ALLOW_EXPERIMENTAL_SAML === "1";
+}
+
+/** Fail closed if auth.saml is enabled without explicit opt-in via TFAB_ALLOW_EXPERIMENTAL_SAML=1. */
+export function assertSamlAllowed(): void {
+  if (!samlEnabled()) {
+    throw new Error(
+      "auth.saml is experimental and disabled by default (use auth.oidc for SSO, or set TFAB_ALLOW_EXPERIMENTAL_SAML=1 to opt in)",
+    );
+  }
+}
+
 const b64 = (u: Uint8Array) => btoa(String.fromCharCode(...u));
 const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const enc = new TextEncoder();

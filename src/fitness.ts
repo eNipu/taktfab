@@ -51,9 +51,11 @@ export function armKey(harness: string, model?: string): string {
   return model && !harness.endsWith(model) ? `${harness}@${model}` : harness;
 }
 
-export function costSource(harness: string, model?: string): CostSource {
+export function costSource(harness: string, model?: string, apiKeyMode = false): CostSource {
   if (harness.startsWith("scripted:")) return "local";
-  if (["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli"].includes(harness)) return model?.startsWith("api:") ? "api" : "subscription";
+  if (["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli"].includes(harness)) {
+    return apiKeyMode || model?.startsWith("api:") ? "api" : "subscription";
+  }
   const m = model ?? harness.split(":").slice(1).join(":");
   return /^(ollama|lmstudio|mlx|vllm)\//.test(m) ? "local" : "api";
 }
@@ -140,7 +142,7 @@ function rowsForRun(evs: LedgerEvent[]): FitnessRow[] {
       outcome: { testsPassed, sealIntact, accepted, humanEditRatio: done ? her : null, reverted7d: done ? rev : null },
       reward,
       costUsd: rs.reduce((a, e) => a + Number(e.data.costUsd ?? 0), 0),
-      costSource: costSource(last.harness, last.model),
+      costSource: costSource(last.harness, last.model, !!last.apiKeyMode),
       tokensIn: rs.reduce((a, e) => a + Number(e.data.tokensIn ?? 0), 0),
       tokensOut: rs.reduce((a, e) => a + Number(e.data.tokensOut ?? 0), 0),
       ms: rs.reduce((a, e) => a + Number(e.data.ms ?? 0), 0),

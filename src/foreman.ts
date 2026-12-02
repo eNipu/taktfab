@@ -117,7 +117,7 @@ export class Foreman {
 
   // ---------- commands ----------
 
-  async start(input: TaskSpec): Promise<string> {
+  async start(input: TaskSpec, by?: string): Promise<string> {
     const top = await git(["rev-parse", "--show-toplevel"], input.repo);
     if (top.code !== 0) throw new Error(`${input.repo} is not a git repository`);
     const repo = top.stdout.trim();
@@ -125,7 +125,7 @@ export class Foreman {
     const clean = sanitizeUntrusted(input.goal);
     const spec: TaskSpec = { ...input, repo, goal: clean.text, testDir: input.testDir.replace(/\/$/, "") };
     const id = shortId("r");
-    this.ledger.append(id, "task.created", { spec, base, budgetUsd: this.cfg.perRunUsd });
+    this.ledger.append(id, "task.created", { spec, base, budgetUsd: this.cfg.perRunUsd, ...(by ? { by } : {}) });
     if (clean.removed.length || clean.suspicious.length) {
       this.ledger.append(id, "poka.warning", { id: "PY-SAN", message: `goal text sanitized: removed ${clean.removed.join(", ") || "nothing"}; suspicious patterns: ${clean.suspicious.length}` });
     }
@@ -334,7 +334,7 @@ export class Foreman {
     for (const role of ["tester", "builder"] as const) {
       if (routes[role]) continue;
       const h = this.harnessFor(role, s.spec);
-      if (!allows(residency, h.id, h.model)) {
+      if (!allows(residency, h.id, h.model, !!h.apiKeyMode)) {
         throw new Error(`PY023: the ${role} ${h.id} may not see this repository (${residency.rules.join("; ")})`);
       }
     }
@@ -447,10 +447,10 @@ export class Foreman {
       const pools = new Map(quotaStatus(this.ledger, this.cfg.quotas, this.now()).map((p) => [p.pool, p]));
       for (const arm of this.cfg.roles[role]!.candidates) {
         if (exclude.includes(arm)) continue;
-        const h = makeHarness(arm);
-        if (!allows(residency, h.id, h.model)) { kept.push(arm); continue; } // hard constraint, before anything else
+        const h = makeHarness(arm, undefined, this.cfg.roles[role]?.authMode);
+        if (!allows(residency, h.id, h.model, !!h.apiKeyMode)) { kept.push(arm); continue; } // hard constraint, before anything else
         if (!(await h.available())) continue;
-        const { pool, source } = poolOf(h.id, h.model);
+        const { pool, source } = poolOf(h.id, h.model, !!h.apiKeyMode);
         const q = pools.get(pool);
         if (q?.limitedUntil) { out.push(`${arm} (${pool} until ${hhmm(q.limitedUntil)})`); continue; } // hard constraint
         installed.push({ arm, family: h.family, source, remaining: q?.remaining });
@@ -482,8 +482,8 @@ export class Foreman {
     const rows = fitnessRows(this.ledger).filter((r) => r.run !== s.id);
     const next = await this.pickArm(s, "builder", s.done.kit.context?.bucket ?? "", s.done.kit.residency, testerFamily, rows, tried);
     if (!next) return null;
-    this.ledger.append(s.id, "route.escalated", { role: "builder", from: armKey(current.id, current.model), to: next.arm, attempt, reason: next.reason });
-    return makeHarness(next.arm);
+    this.ledger.append(s.id, "route.escalated", { role: "builder", from: armKey(current.id, current.rawModel ?? current.model), to: next.arm, attempt, reason: next.reason });
+    return makeHarness(next.arm, undefined, this.cfg.roles.builder?.authMode);
   }
 
   private async bayStep(s: RunState): Promise<StepResult> {
@@ -533,7 +533,7 @@ export class Foreman {
       const spend = this.spendCheck(s);
       if (spend) return spend;
       if (attempt > 1) {
-        tried.push(armKey(builder.id, builder.model));
+        tried.push(armKey(builder.id, builder.rawModel ?? builder.model));
         builder = (await this.escalate(s, builder, tried, attempt)) ?? builder;
       }
       const prompt = builderPrompt(s, notes);
@@ -862,9 +862,9 @@ export class Foreman {
     if (this.routed(role, spec)) {
       const arm = routes?.[role]?.arm;
       if (!arm) throw new Error(`role ${role} is routed by the ledger but the kit step chose no harness`);
-      return makeHarness(arm);
+      return makeHarness(arm, undefined, rc?.authMode);
     }
-    return makeHarness(spec[role] ?? rc?.harness ?? (role === "tester" ? "codex" : "claude-code"), rc?.model);
+    return makeHarness(spec[role] ?? rc?.harness ?? (role === "tester" ? "codex" : "claude-code"), rc?.model, rc?.authMode);
   }
 
   /** Spend for today (in the factory's time zone) against the daily limit, raises included. */
@@ -936,7 +936,7 @@ export class Foreman {
   private now(): Date { return this.deps.now?.() ?? new Date(); }
 
   private async runAgent(s: RunState, role: string, h: Harness, prompt: string, workdir: string, attempt: number): Promise<HarnessResult> {
-    const { pool } = poolOf(h.id, h.model);
+    const { pool } = poolOf(h.id, h.model, !!h.apiKeyMode);
     const q = quotaStatus(this.ledger, this.cfg.quotas, this.now()).find((p) => p.pool === pool);
     if (q?.limitedUntil) throw new QuotaError(`the ${pool} subscription is out of quota until ${hhmm(q.limitedUntil)}; ${role} ${h.id} was not started`, pool, q.limitedUntil);
     const before = new Set(await statusLines(s.spec.repo));
@@ -984,7 +984,8 @@ export class Foreman {
     this.ledger.append(run, "harness.result", {
       ...(r.touched?.length ? { touched: r.touched.slice(0, 200) } : {}),
       ...(r.permissions ? { permissions: r.permissions } : {}),
-      role, harness: h.id, model: h.model ?? r.model, arm: armKey(h.id, h.model), family: !h.model && r.model ? familyOf(h.id, r.model) : h.family,
+      role, harness: h.id, model: h.model ?? r.model, arm: armKey(h.id, h.rawModel ?? h.model), family: !h.model && r.model ? familyOf(h.id, r.model) : h.family,
+      ...(h.apiKeyMode ? { apiKeyMode: true } : {}),
       attempt, ok: r.ok, summary: r.summary,
       costUsd: r.costUsd, tokensIn: r.tokensIn, tokensOut: r.tokensOut, ms: r.ms,
     });

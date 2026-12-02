@@ -114,6 +114,8 @@ describe("M4 SAML SP", () => {
   });
 
   test("cockpit /saml/metadata, /saml/login redirect, /saml/acs sets a session cookie that authorizes by role", async () => {
+    const prev = process.env.TFAB_ALLOW_EXPERIMENTAL_SAML;
+    process.env.TFAB_ALLOW_EXPERIMENTAL_SAML = "1";
     const idp = await fakeIdP();
     const cfg = testConfig({
       auth: { saml: SAML_RAW(idp.certPem, "http://127.0.0.1:7070/saml/acs"), session_secret: "sess-secret" },
@@ -122,10 +124,11 @@ describe("M4 SAML SP", () => {
     ledger.append("r1", "task.created", { spec: { goal: "g", repo: ".", testCmd: "t", testDir: "t" }, base: "main", budgetUsd: 3 });
     ledger.append("r1", "gate.opened", { gate: "g2-x", kind: "G2", title: "Merge", risk: 5 });
     const foreman = new Foreman(ledger, cfg);
-    const srv = serve(foreman, cfg, 0, new Commentator(), null);
-    const base = `http://127.0.0.1:${srv.port}`;
-    cfg.auth.saml!.acsUrl = `${base}/saml/acs`; // the server got a random port
+    let srv: ReturnType<typeof serve> | undefined;
     try {
+      srv = serve(foreman, cfg, 0, new Commentator(), null);
+      const base = `http://127.0.0.1:${srv.port}`;
+      cfg.auth.saml!.acsUrl = `${base}/saml/acs`; // the server got a random port
       // fail-closed with saml configured
       expect((await fetch(`${base}/api/state`)).status).toBe(401);
       // metadata
@@ -154,6 +157,10 @@ describe("M4 SAML SP", () => {
       const forged = await other.signResponse({ id: "_acs2", dest: saml.acsUrl, audience: saml.entityId, nameId: "evil", groups: ["taktfab-admin"] });
       const bad = await fetch(`${base}/saml/acs`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ SAMLResponse: forged }) });
       expect(bad.status).toBe(401);
-    } finally { srv.stop(true); }
+    } finally {
+      srv?.stop(true);
+      if (prev === undefined) delete process.env.TFAB_ALLOW_EXPERIMENTAL_SAML;
+      else process.env.TFAB_ALLOW_EXPERIMENTAL_SAML = prev;
+    }
   });
 });

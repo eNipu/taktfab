@@ -1,13 +1,15 @@
 // Minimal live cockpit for M0: runs, Jidoka gates, Andon, live ledger events.
-// Binds to 127.0.0.1 only. POSTs require an `X-Taktfab: 1` header, which a
-// cross-site form cannot send, so other websites cannot approve gates.
+// Binds to 127.0.0.1 by default (configurable via --host or server.host).
+// POSTs require an `X-Taktfab: 1` header, which a cross-site form cannot send,
+// so other websites cannot approve gates.
 // M4 "Harden": SCIM 2.0 provisioning, a SAML 2.0 SP, and audit export on top.
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { Commentator } from "./commentator";
 import type { Config } from "./config";
 import { statusLine } from "./commentator";
 import type { GrowthLine } from "./growth";
+import { lintConfig } from "./lint";
 import { authorizeUrl, discover, exchangeCode, pkce, roleFromClaims, signSession, verifyIdToken, verifySession } from "./oidc";
 import { buildAuditBundle, exportAudit, verifyAudit } from "./audit";
 import { benchTable } from "./bench";
@@ -17,7 +19,7 @@ import { STEPS, type Foreman } from "./foreman";
 import { doraMetrics } from "./ops";
 import { quotaStatus } from "./quota";
 import { groupToScim, listResponse, ScimProvisioner, userToScim } from "./scim";
-import { loginRedirect, spMetadata, verifySamlResponse } from "./saml";
+import { assertSamlAllowed, loginRedirect, spMetadata, verifySamlResponse } from "./saml";
 
 /** The Gemba floor: the whole line at a glance — every run at its step, what is
  *  waiting, what the line spent today, which agent is winning, the bench, Kaizen. */
@@ -81,7 +83,26 @@ function authz(cfg: Config, req: Request, min: Role, scim?: ScimProvisioner | nu
   return { ok: false };
 }
 
-export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = new Commentator(), growth: GrowthLine | null = null) {
+/** True when a bind host is loopback-only (safe for unauthenticated local dev mode). */
+export function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h.startsWith("127.");
+}
+
+function hasCockpitAuth(cfg: Config): boolean {
+  return Boolean(cfg.auth.tokens.length || cfg.auth.oidc || cfg.auth.scim || cfg.auth.saml);
+}
+
+/** Build the Set-Cookie header for tfab_session, adding Secure on HTTPS / TLS-terminated proxies. */
+export function sessionCookie(session: string, req: Request): string {
+  const xfProto = (req.headers.get("x-forwarded-proto") ?? "").split(",")[0]?.trim().toLowerCase();
+  const secure = /^https:\/\//i.test(req.url) || xfProto === "https";
+  return `tfab_session=${session}; Path=/; HttpOnly; SameSite=Lax${secure ? "; Secure" : ""}`;
+}
+
+/** Build the cockpit route map (exported for pure in-process unit tests without binding a socket). */
+export function createRoutes(foreman: Foreman, cfg: Config, commentator = new Commentator(), growth: GrowthLine | null = null) {
+  if (cfg.auth.saml) assertSamlAllowed();
   const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } });
   const guarded = (req: Request) => req.headers.get("x-taktfab") === "1";
   const denied = () => json({ error: "unauthorized: Bearer token from auth.tokens, a SCIM-issued token, or sign in via /login (auth.oidc) or /saml/login (auth.saml)" }, 401);
@@ -95,11 +116,7 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
   };
   const A = (req: Request, min: Role) => authz(cfg, req, min, scim);
 
-  return Bun.serve({
-    hostname: "127.0.0.1",
-    port,
-    idleTimeout: 0,
-    routes: {
+  return {
       "/": () => new Response(PAGE.replace("{{NAME}}", escapeHtml(cfg.name)).replace("{{SSO}}", [
         cfg.auth.oidc ? '<a href="/login" style="color:inherit">Sign in with SSO (OIDC)</a>' : "",
         cfg.auth.saml ? '<a href="/saml/login" style="color:inherit">Sign in with SSO (SAML)</a>' : "",
@@ -129,7 +146,7 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
           const claims = await verifyIdToken(disc, tok.id_token, { clientId: o.clientId });
           const role = roleFromClaims(claims, o);
           const session = signSession({ sub: claims.sub, name: claims.name ?? claims.preferred_username ?? claims.sub, role, exp: Math.floor(Date.now() / 1000) + 8 * 3600 }, cfg.auth.sessionSecret);
-          return new Response(null, { status: 302, headers: { location: "/", "set-cookie": `tfab_session=${session}; Path=/; HttpOnly; SameSite=Lax` } });
+          return new Response(null, { status: 302, headers: { location: "/", "set-cookie": sessionCookie(session, req) } });
         } catch (e: any) { return json({ error: String(e?.message ?? e) }, 401); }
       },
       "/api/state": async (req) => {
@@ -147,11 +164,13 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
       "/api/memory/:id/:action": {
         POST: async (req) => {
           if (!guarded(req)) return json({ error: "missing X-Taktfab header" }, 403);
-          if (!A(req, "approver").ok) return denied();
+          const a = A(req, "approver");
+          if (!a.ok) return denied();
           if (!foreman.cortex) return json({ error: "memory is off" }, 400);
           const { id, action } = req.params;
+          const actor = a.by ?? "cockpit";
           try {
-            if (action === "accept") return json(await foreman.cortex.accept(id, "cockpit"));
+            if (action === "accept") return json(await foreman.cortex.accept(id, actor));
             if (action === "reject") { await foreman.cortex.reject(id); return json({ ok: true }); }
             return json({ error: `unknown action ${action}` }, 404);
           } catch (e: any) { return json({ error: String(e?.message ?? e) }, 400); }
@@ -174,15 +193,61 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
         });
         return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
       },
+      "/api/tasks": {
+        POST: async (req) => {
+          if (!guarded(req)) return json({ error: "missing X-Taktfab header" }, 403);
+          const a = A(req, "approver");
+          if (!a.ok) return denied();
+          const errs = lintConfig(cfg).filter((f) => f.level === "error");
+          if (errs.length) return json({ error: `factory.yaml has ${errs.length} lint error(s)`, findings: errs }, 400);
+          const body: any = await req.json().catch(() => null);
+          const goal = typeof body?.goal === "string" ? body.goal.trim() : "";
+          const repoIn = typeof body?.repo === "string" ? body.repo.trim() : "";
+          const testCmd = typeof body?.testCmd === "string" ? body.testCmd.trim() : "";
+          const testDir = typeof body?.testDir === "string" ? body.testDir.trim() : "";
+          if (!goal || !repoIn || !testCmd || !testDir) {
+            return json({ error: "missing required fields: goal, repo, testCmd, testDir" }, 400);
+          }
+          if (isAbsolute(testDir) || testDir === "." || testDir.split(/[\\/]/).some((seg) => seg === "..")) {
+            return json({ error: "testDir must be a relative path inside the repository (no '.', '..', or absolute paths)" }, 400);
+          }
+          if (body.env !== undefined && body.env !== "dev" && body.env !== "staging" && body.env !== "prod") {
+            return json({ error: `invalid env "${String(body.env)}" (expected dev, staging, or prod)` }, 400);
+          }
+          if (body.scope !== undefined && (!Array.isArray(body.scope) || !body.scope.every((x: unknown) => typeof x === "string"))) {
+            return json({ error: "scope must be an array of strings" }, 400);
+          }
+          const base = resolve(cfg.baseDir);
+          const repo = resolve(base, repoIn);
+          if (repo !== base && !repo.startsWith(base + "/")) {
+            return json({ error: `repo "${repoIn}" escapes factory baseDir` }, 403);
+          }
+          const env: "dev" | "staging" | "prod" = body.env ?? "dev";
+          const scope = body.scope ? (body.scope as string[]).map((s) => s.trim()).filter(Boolean) : undefined;
+          const actor = a.by ?? "cockpit";
+          try {
+            const id = await foreman.start({
+              goal, repo, testCmd, testDir, env,
+              ...(scope?.length ? { scope } : {}),
+              ...(typeof body.tester === "string" && body.tester ? { tester: body.tester } : {}),
+              ...(typeof body.builder === "string" && body.builder ? { builder: body.builder } : {}),
+            }, actor);
+            foreman.run(id).catch((e) => console.error(e));
+            return json({ id, status: "running", by: actor }, 202);
+          } catch (e: any) { return json({ error: String(e?.message ?? e) }, 400); }
+        },
+      },
       "/api/gates/:id/:action": {
         POST: async (req) => {
           if (!guarded(req)) return json({ error: "missing X-Taktfab header" }, 403);
           const a = A(req, "approver");
           if (!a.ok) return denied();
           const { id, action } = req.params;
+          const actor = a.by ?? "cockpit";
+          const body: any = await req.json().catch(() => ({}));
           try {
-            if (action === "approve") { foreman.approve(id, "cockpit").catch((e) => console.error(e)); return json({ ok: true }, 202); }
-            if (action === "reject") { foreman.reject(id, "cockpit"); return json({ ok: true }); }
+            if (action === "approve") { foreman.approve(id, actor).catch((e) => console.error(e)); return json({ ok: true, by: actor }, 202); }
+            if (action === "reject") { foreman.reject(id, actor, typeof body?.reason === "string" ? body.reason : ""); return json({ ok: true, by: actor }); }
             return json({ error: "unknown action" }, 404);
           } catch (e: any) { return json({ error: String(e?.message ?? e) }, 400); }
         },
@@ -191,13 +256,15 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
       "/api/andon": {
         POST: async (req) => {
           if (!guarded(req)) return json({ error: "missing X-Taktfab header" }, 403);
-          if (!A(req, "approver").ok) return denied();
+          const a = A(req, "approver");
+          if (!a.ok) return denied();
+          const actor = a.by ?? "cockpit";
           const body: any = await req.json().catch(() => ({}));
           if (body.release) {
-            foreman.release(body.run, "cockpit");
+            foreman.release(body.run, actor);
             for (const r of foreman.runs()) if (r.status === "running") foreman.run(r.id).catch((e) => console.error(e));
-          } else foreman.andon(body.run, "cockpit");
-          return json({ ok: true });
+          } else foreman.andon(body.run, actor);
+          return json({ ok: true, by: actor });
         },
       },
 
@@ -206,7 +273,9 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
       "/api/ops/run/:name": {
         POST: async (req) => {
           if (!guarded(req)) return json({ error: "missing X-Taktfab header" }, 403);
-          if (!A(req, "approver").ok) return denied();
+          const a = A(req, "approver");
+          if (!a.ok) return denied();
+          const actor = a.by ?? "cockpit";
           const name = req.params.name;
           const body: any = await req.json().catch(() => ({}));
           const target = String(body.target ?? "prod");
@@ -214,11 +283,11 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
           if (name === "__deploy__" && !cfg.ops.targets[target]) return json({ error: `no ops.targets.${target}` }, 400);
           try {
             const id = await foreman.start({
-              goal: `${name === "__deploy__" ? "deploy" : `runbook ${name}`} on ${target} (cockpit)`,
+              goal: `${name === "__deploy__" ? "deploy" : `runbook ${name}`} on ${target} (${actor})`,
               repo: body.repo ? String(body.repo) : cfg.baseDir, testCmd: "true", testDir: ".",
               env: target === "prod" ? "prod" : target === "staging" ? "staging" : "dev",
               ops: { action: name, target, revision: body.revision ? String(body.revision) : undefined },
-            });
+            }, actor);
             foreman.run(id).catch((e) => console.error(e));
             const st = foreman.state(id);
             const gate = st.gates.find((g) => g.status === "open");
@@ -269,7 +338,7 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
           try {
             const claims = await verifySamlResponse(response, s);
             const session = signSession({ sub: claims.nameId, name: claims.nameId, role: claims.role, exp: Math.floor(Date.now() / 1000) + 8 * 3600 }, cfg.auth.sessionSecret);
-            return new Response(null, { status: 302, headers: { location: relay.startsWith("/") ? relay : "/", "set-cookie": `tfab_session=${session}; Path=/; HttpOnly; SameSite=Lax` } });
+            return new Response(null, { status: 302, headers: { location: relay.startsWith("/") ? relay : "/", "set-cookie": sessionCookie(session, req) } });
           } catch (e: any) {
             return json({ error: String(e?.message ?? e) }, 401);
           }
@@ -345,7 +414,26 @@ export function serve(foreman: Foreman, cfg: Config, port = 7070, commentator = 
           catch (e: any) { return json({ error: String(e?.message ?? e) }, 404); }
         },
       },
-    },
+  };
+}
+
+export function serve(
+  foreman: Foreman,
+  cfg: Config,
+  port = cfg.server.port,
+  commentator = new Commentator(),
+  growth: GrowthLine | null = null,
+  host = cfg.server.host,
+) {
+  if (!isLoopbackHost(host) && !hasCockpitAuth(cfg)) {
+    throw new Error(`refusing to bind cockpit to non-loopback host "${host}" without authentication configured (set auth.tokens or auth.oidc)`);
+  }
+  const routes = createRoutes(foreman, cfg, commentator, growth);
+  return Bun.serve({
+    hostname: host,
+    port,
+    idleTimeout: 0,
+    routes,
     fetch: () => new Response("not found", { status: 404 }),
   });
 }

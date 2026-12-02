@@ -11,10 +11,15 @@ import { SCANNERS, type Severity, SEVERITIES } from "./security";
 export type Driver = "local" | "docker" | "apple-container" | "smolvm" | "kata";
 export const DRIVERS: Driver[] = ["local", "docker", "apple-container", "smolvm", "kata"];
 
+export type AuthMode = "subscription" | "api_key" | "enterprise_seat";
+const AUTH_MODES: readonly AuthMode[] = ["subscription", "api_key", "enterprise_seat"];
+
 export interface RoleConfig {
   /** A harness spec, or "ledger" to let the router pick from `candidates`. */
   harness: string;
   model?: string;
+  /** Explicit auth mode for commercial compliance (PY015). */
+  authMode?: AuthMode;
   /** Arms the router may pick for this role: "claude-code", "claude-code@sonnet", "opencode:ollama/qwen3-coder". */
   candidates: string[];
   tools: string[];
@@ -188,6 +193,8 @@ export interface Config {
   };
   /** Work queue (M3 swarm): inproc on one node, NATS for a swarm of `tfab worker`s. */
   queue: { driver: "inproc" | "nats"; url: string };
+  /** Cockpit HTTP server bind address. */
+  server: { host: string; port: number };
   retries: number;
   roles: Record<string, RoleConfig>;
   reactions: Array<{ when: string; where?: string; do: string; locked?: boolean }>;
@@ -217,9 +224,11 @@ export function normalize(raw: any, baseDir: string): Config {
   for (const [name, r] of Object.entries<any>(raw.roles ?? {})) {
     const candidates: string[] = Array.isArray(r?.candidates) ? r.candidates.map(String) : [];
     const prefersLedger = Array.isArray(r?.models?.prefer) && r.models.prefer.includes("ledger");
+    const authMode = AUTH_MODES.includes(r?.auth_mode) ? (r.auth_mode as AuthMode) : undefined;
     roles[name] = {
       harness: r?.harness ?? (prefersLedger && candidates.length ? "ledger" : DEFAULT_ROLES[name]?.harness ?? "claude-code"),
       model: r?.model,
+      ...(authMode ? { authMode } : {}),
       candidates,
       tools: Array.isArray(r?.tools) ? r.tools : [],
     };
@@ -281,6 +290,7 @@ export function normalize(raw: any, baseDir: string): Config {
     notify: notifyConfig(raw),
     auth: authConfig(raw),
     queue: queueConfig(raw),
+    server: { host: String(raw.server?.host ?? "127.0.0.1"), port: Number(raw.server?.port ?? 7070) },
     retries: Number(raw.verify?.retries ?? 2),
     roles,
     reactions: Array.isArray(raw.reactions) ? raw.reactions : [],

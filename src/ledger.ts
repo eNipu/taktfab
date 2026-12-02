@@ -137,10 +137,21 @@ export class Ledger {
     this.backend = typeof pathOrBackend === "string" ? new SqliteBackend(pathOrBackend) : pathOrBackend;
   }
 
-  /** Open any store: postgres://… (async connect) or a SQLite path / :memory:. */
+  /** Open any store: postgres(ql)://… (async connect), sqlite://… or a SQLite path / :memory:. */
   static async open(store = ":memory:"): Promise<Ledger> {
-    if (String(store).startsWith("postgres://")) return new Ledger(await PgBackend.connect(store));
-    return new Ledger(store);
+    const raw = String(store);
+    const m = /^([a-z][a-z0-9+.-]*):\/\//i.exec(raw);
+    if (m) {
+      const scheme = m[1]!.toLowerCase();
+      if (scheme === "postgres" || scheme === "postgresql") return new Ledger(await PgBackend.connect(raw));
+      if (scheme === "sqlite") {
+        const path = raw.slice(m[0].length);
+        if (!path.trim()) throw new Error("Ledger.open: sqlite:// URI requires a non-empty path");
+        return new Ledger(path);
+      }
+      throw new Error(`Ledger.open: unsupported store URI scheme "${scheme}://"`);
+    }
+    return new Ledger(raw);
   }
 
   append(run: string, type: string, data: unknown = {}): LedgerEvent {

@@ -450,6 +450,8 @@ The weights are config. Later we calibrate them against escaped defects: changes
 
 ## W10 — Team / swarm / enterprise · Rank 10
 
+> **Active execution plan (2026-12-02 · D14–D16):** See [team-oneclick-backlog.md](team-oneclick-backlog.md) for the adversarially verified P0 bug list, Sprint 0–3 shipping backlog (One-Click Team Factory, GitHub PR loop, Slack gates, zero-dep OTLP + opt-in Langfuse OSS without a paid gateway, and `Bun.sql` swarm graduation).
+
 **Tasks (outline):**
 - Postgres + NATS JetStream mode
 - Multi-user auth (OIDC) → RBAC → SAML/SCIM

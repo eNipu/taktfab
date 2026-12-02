@@ -83,14 +83,19 @@ export async function verifyIdToken(disc: OidcDiscovery, idToken: string, o: { c
   return claims;
 }
 
-/** Map OIDC claims to a Taktfab role: auth.oidc.role_map over the role claim, default viewer. */
+const ROLE_RANK: Record<"viewer" | "approver" | "admin", number> = { viewer: 1, approver: 2, admin: 3 };
+
+/** Map OIDC claims to a Taktfab role: auth.oidc.role_map over the role claim, highest privilege wins, default viewer. */
 export function roleFromClaims(claims: Record<string, any>, oidcCfg: NonNullable<Config["auth"]["oidc"]>): "viewer" | "approver" | "admin" {
   const claim = claims[oidcCfg.roleClaim ?? "groups"];
   const values = Array.isArray(claim) ? claim.map(String) : claim !== undefined ? [String(claim)] : [];
+  let best: "viewer" | "approver" | "admin" = "viewer";
   for (const [k, role] of Object.entries(oidcCfg.roleMap ?? {})) {
-    if (values.includes(k) && (role === "viewer" || role === "approver" || role === "admin")) return role;
+    if (values.includes(k) && (role === "viewer" || role === "approver" || role === "admin")) {
+      if (ROLE_RANK[role] > ROLE_RANK[best]) best = role;
+    }
   }
-  return "viewer";
+  return best;
 }
 
 /** HMAC-SHA-256 signed session cookie payload (tfab_session). */

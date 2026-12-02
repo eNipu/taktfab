@@ -15,8 +15,8 @@ import { costSource, type CostSource } from "./fitness";
 export interface PoolConfig { windowMs: number; tokens?: number; runs?: number }
 
 /** Which pool a harness draws from: one per subscription account, plus local and API. */
-export function poolOf(harness: string, model?: string): { pool: string; source: CostSource } {
-  const source = costSource(harness, model);
+export function poolOf(harness: string, model?: string, apiKeyMode = false): { pool: string; source: CostSource } {
+  const source = costSource(harness, model, apiKeyMode);
   if (source !== "subscription") return { pool: source, source };
   if (harness === "claude-code" || harness === "claude-acp") return { pool: "claude", source };
   if (harness === "codex" || harness === "codex-acp") return { pool: "chatgpt", source };
@@ -86,7 +86,7 @@ const usesOf = (evs: LedgerEvent[]) => {
   const limits = new Map<string, Array<{ t: number; until?: number }>>();
   for (const e of evs) {
     if (e.type === "harness.result") {
-      const { pool } = poolOf(e.data.harness, e.data.model);
+      const { pool } = poolOf(e.data.harness, e.data.model, !!e.data.apiKeyMode);
       // The window opens when the run started, not when it ended.
       const t = new Date(e.ts).getTime() - Number(e.data.ms ?? 0);
       (byPool.get(pool) ?? byPool.set(pool, []).get(pool)!).push({ t, tokens: Number(e.data.tokensIn ?? 0) + Number(e.data.tokensOut ?? 0) });

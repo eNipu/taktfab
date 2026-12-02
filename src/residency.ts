@@ -78,8 +78,8 @@ export async function residencyFor(cfg: Config, repo: string, scope: string[]): 
 }
 
 /** May this agent run under these rules? */
-export function allows(r: Residency, harness: string, model?: string): boolean {
+export function allows(r: Residency, harness: string, model?: string, apiKeyMode = false): boolean {
   if (!r.only) return true;
-  const { pool, source } = poolOf(harness, model);
+  const { pool, source } = poolOf(harness, model, apiKeyMode);
   return r.only.includes(source) || r.only.includes(pool) || r.only.includes(familyOf(harness, model)) || r.only.includes(harness);
 }
