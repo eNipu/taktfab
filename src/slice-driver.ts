@@ -337,6 +337,23 @@ function commercializeArm(arm: string, commercial: boolean): string {
   return arm;
 }
 
+/** Select planner arm while respecting active quota limits (falls back to Codex/Gemini if preferred pool is limited). */
+export function selectPlannerArm(cfg: Config, ledger: Ledger): string {
+  const limitedPools = new Set(
+    quotaStatus(ledger, cfg.quotas).filter((q) => q.limitedUntil).map((q) => q.pool),
+  );
+  const preferred = cfg.autopilot.tiers?.[2]?.planner ?? (cfg.commercial ? "claude-code@api:opus" : "claude-code@opus");
+  const candidates = [
+    preferred,
+    ...["codex-acp@gpt-5.4", "codex-acp", "gemini-cli"].map((a) => commercializeArm(a, cfg.commercial)),
+  ];
+  for (const cand of candidates) {
+    const c = parseArm(cand);
+    if (!limitedPools.has(poolOf(c.harness, c.model, c.model?.startsWith("api:")).pool)) return cand;
+  }
+  return preferred;
+}
+
 /** Map a `plan.json` slice (`tier`, `risk`, `allow`, `title`) through Taktfab's Central Dispatcher + Quota Tracker. */
 export function dispatchSlice(slice: SliceSpec, cfg: Config, ledger: Ledger): SliceDispatch {
   const forced: ComplexityTier =
@@ -357,7 +374,7 @@ export function dispatchSlice(slice: SliceSpec, cfg: Config, ledger: Ledger): Sl
     commercial: cfg.commercial,
   });
 
-  // Check active subscription quota pools so we avoid dispatching into an exhausted 5h/24h window when possible
+  // Check active subscription quota pools so we avoid dispatching into an exhausted window (5h/24h/weekly)
   const limitedPools = new Set(
     quotaStatus(ledger, cfg.quotas).filter((q) => q.limitedUntil).map((q) => q.pool),
   );
@@ -365,34 +382,48 @@ export function dispatchSlice(slice: SliceSpec, cfg: Config, ledger: Ledger): Sl
     const c = parseArm(arm);
     return limitedPools.has(poolOf(c.harness, c.model, c.model?.startsWith("api:")).pool);
   };
+  const hasExplicitLocal = Boolean(cfg.raw?.providers?.local);
+  const isUsableFallback = (arm: string): boolean => {
+    if (isPoolLimited(arm)) return false;
+    if (!hasExplicitLocal && /^opencode:ollama\//i.test(arm)) return false;
+    return true;
+  };
 
-  const fallbackArms = ["codex-acp", "gemini-cli", "claude-code@opus"].map((a) => commercializeArm(a, cfg.commercial));
+  const fallbackArmsForTier = (tier: ComplexityTier): string[] => {
+    const raw = tier === 0
+      ? ["gemini-cli", "codex-acp", "claude-code@haiku"]
+      : tier === 1
+        ? ["codex-acp", "gemini-cli", "claude-code@sonnet"]
+        : ["codex-acp@gpt-5.4", "gemini-cli", "claude-code@opus"];
+    return raw.map((a) => commercializeArm(a, cfg.commercial));
+  };
 
-  const pickBuilder = (preferred: string, alt1: string, alt2: string): string => {
-    for (const cand of [preferred, alt1, alt2, ...fallbackArms]) {
-      if (!isPoolLimited(cand)) return cand;
+  const pickBuilder = (tier: ComplexityTier, preferred: string, alt1: string, alt2: string): string => {
+    if (!isPoolLimited(preferred)) return preferred;
+    for (const cand of [alt1, alt2, ...fallbackArmsForTier(tier)]) {
+      if (isUsableFallback(cand)) return cand;
     }
     return preferred;
   };
 
-  const pickCrossFamily = (builderArm: string, preferred: string, fallback: string): string => {
+  const pickCrossFamily = (tier: ComplexityTier, builderArm: string, preferred: string, fallback: string): string => {
     const b = parseArm(builderArm);
     const bFam = familyOf(b.harness, b.model);
-    for (const cand of [preferred, fallback, ...fallbackArms]) {
+    for (const cand of [preferred, fallback, ...fallbackArmsForTier(tier)]) {
       const c = parseArm(cand);
       if (familyOf(c.harness, c.model) === bFam) continue;
-      if (isPoolLimited(cand)) continue;
+      if (!isUsableFallback(cand)) continue;
       return cand;
     }
     return preferred;
   };
 
   const chain = d.escalationChain.map((step) => {
-    const builder = pickBuilder(step.builder, step.verifier, step.tester);
+    const builder = pickBuilder(step.tier, step.builder, step.verifier, step.tester);
     return {
       tier: step.tier,
       builder,
-      reviewer: pickCrossFamily(builder, step.verifier, step.tester),
+      reviewer: pickCrossFamily(step.tier, builder, step.verifier, step.tester),
     };
   });
 
@@ -668,7 +699,7 @@ export async function driveFactoryJob(
 
   if (!hasFullPlan()) {
     mkdirSync(join(jobDir, "prompts"), { recursive: true });
-    const plannerArm = cfg.autopilot.tiers?.[2]?.planner ?? (cfg.commercial ? "claude-code@api:opus" : "claude-code@opus");
+    const plannerArm = selectPlannerArm(cfg, ledger);
     const planner = resolveHarness(plannerArm, "planner");
     const jobRelPrefix = `factory/jobs/${jobId}/`;
     const beforePlan = await repoStatusMap(repo);

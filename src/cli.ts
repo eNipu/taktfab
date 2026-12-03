@@ -606,6 +606,20 @@ async function main() {
   }
 
   if (cmd === "quota") {
+    if (pos[1] === "limit") {
+      const pool = pos[2];
+      const untilRaw = typeof flags.until === "string" ? flags.until : pos[3];
+      const untilDate = untilRaw ? new Date(untilRaw) : null;
+      if (!pool || !untilDate || Number.isNaN(untilDate.getTime())) {
+        ledger.close();
+        console.error('usage: tfab quota limit <pool> --until <ISO-8601-timestamp>  (e.g. tfab quota limit claude --until 2026-12-05T22:00:00+01:00)');
+        process.exit(2);
+      }
+      ledger.append("quota", "quota.limited", { pool, resetsAt: untilDate.toISOString(), manual: true });
+      ledger.close();
+      console.log(`${C.sig("⏸")} pool ${C.bold(pool)} marked limited until ${untilDate.toLocaleString()} (${untilDate.toISOString()})`);
+      return;
+    }
     const qs = quotaStatus(ledger, cfg.quotas);
     if (flags.json) return console.log(JSON.stringify(qs, null, 2));
     if (!qs.length) return console.log("No agent runs yet.");

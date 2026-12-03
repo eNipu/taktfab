@@ -14,6 +14,7 @@ import {
   parseReviewReport,
   pickNextBacklogItem,
   recordLesson,
+  selectPlannerArm,
   shortModelTag,
   tickBacklogJob,
 } from "../src/slice-driver";
@@ -137,10 +138,30 @@ describe("slice-driver parsers & dispatch", () => {
     expect(parseArm(dAfterChatgptLimit.reviewer).harness).not.toBe("codex");
     expect(dAfterChatgptLimit.reviewer).toBe("gemini-cli");
 
-    // Exhaust claude pool too: builder must switch away from claude-code!
+    // Exhaust claude pool too: planner & all tiers (T0/T1/T2) must switch strictly to Codex & Gemini (never Claude or unconfigured Ollama)
+    const lClaudeOut = new Ledger(":memory:");
+    lClaudeOut.append("quota", "quota.limited", { pool: "claude", resetsAt: future, manual: true });
+    expect(selectPlannerArm(cfg, lClaudeOut)).toBe("codex-acp@gpt-5.4");
+    for (const s of [
+      { id: "t0", title: "Small slice", tier: "small", risk: "normal" },
+      { id: "t1", title: "Standard slice", tier: "standard", risk: "normal" },
+      { id: "t2", title: "Hard slice", tier: "hard", risk: "high" },
+    ]) {
+      const ds = dispatchSlice(s, cfg, lClaudeOut);
+      expect(ds.builder).not.toContain("claude");
+      expect(ds.builder).not.toContain("ollama");
+      expect(ds.reviewer).not.toContain("claude");
+      expect(ds.reviewer).not.toContain("ollama");
+      expect(familyOf(parseArm(ds.builder).harness, parseArm(ds.builder).model)).not.toBe(
+        familyOf(parseArm(ds.reviewer).harness, parseArm(ds.reviewer).model),
+      );
+    }
+
+    // Exhaust both chatgpt and claude pools on original ledger
     ledger.append("q2", "quota.limited", { pool: "claude", arm: "claude-code@opus", resetsAt: future });
     const dAfterClaudeLimit = dispatchSlice({ id: "1e", title: "Builder quota fallback", tier: "hard", risk: "high" }, cfg, ledger);
     expect(parseArm(dAfterClaudeLimit.builder).harness).not.toBe("claude-code");
+    expect(dAfterClaudeLimit.builder).toBe("gemini-cli");
   });
 });
 
