@@ -108,6 +108,9 @@ Usage:
                                     run ONLY the next ready task from the backlog (shorthand for autopilot --max 1)
   tfab backlog [list | add "<goal>" [--id T1] [--scope a,b] [--depends T0] [--tier 0|1|2] | import <BACKLOG.md>]
                                     view, add, or import Markdown tasks into .taktfab/autopilot.json
+  tfab drive [--repo ../AegisTARA] [--job <id>] [--max-jobs 1] [--dry] [--no-merge] [--no-ci] [--json]
+                                    drive a repo's native factory/ (backlog.md, board.json, plan.json,
+                                    verify.py, board.py) across Claude/Codex/Gemini/local with upward cascade
 
 Global flags: --config <factory.yaml> --driver local|docker|apple-container|smolvm|kata`;
 
@@ -377,6 +380,43 @@ async function main() {
     if (r.backlogFile) console.log(`  backlog:  ${r.backlogFile} (detected test: "${r.detectedTest.testCmd}" in ${r.detectedTest.testDir}/)`);
     console.log(C.dim(`  next:     commit .githooks/ AGENTS.md .gitignore in ${r.repo}, edit .taktfab/autopilot.json, then run \`tfab autopilot --repo ${r.repo}\``));
     return;
+  }
+
+  if (cmd === "drive" && flags.dry) {
+    const { driveFactory } = await import("./slice-driver");
+    const cfg = loadConfig(typeof flags.config === "string" ? flags.config : "factory.yaml");
+    const ledger = existsSync(cfg.ledgerPath) ? await Ledger.open(cfg.ledgerPath) : new Ledger(":memory:");
+    const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+    const maxJobsRaw = typeof flags["max-jobs"] === "string" ? Number(flags["max-jobs"]) : 1;
+    const maxJobs = Number.isFinite(maxJobsRaw) && maxJobsRaw >= 1 ? Math.floor(maxJobsRaw) : 1;
+    try {
+      const results = await driveFactory(ledger, cfg, {
+        repo,
+        jobId: typeof flags.job === "string" ? flags.job : undefined,
+        maxJobs,
+        dryRun: true,
+        noMerge: !!flags["no-merge"],
+        noCi: !!flags["no-ci"],
+        ...(flags["allow-signature"] ? { noSignature: false } : {}),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(results, null, 2));
+        return;
+      }
+      if (!results.length) {
+        console.log(C.dim(`No runnable jobs in ${join(repo, "factory", "backlog.md")} or ${join(repo, "factory", "board.json")}.`));
+        return;
+      }
+      for (const r of results) {
+        console.log(`${C.bold(r.jobId)} · ${r.status}${r.mergeCommit ? ` (${r.mergeCommit.slice(0, 10)})` : ""} · $${r.totalCostUsd.toFixed(2)}`);
+        for (const s of r.slices) {
+          console.log(`  ${s.id.padEnd(6)} T${s.tier} ${s.status.padEnd(11)} model=${s.model.padEnd(18)} lines=${String(s.lines).padStart(4)} gate=${s.gateTries} rev=${s.reviewTries}${s.escalations ? ` esc=${s.escalations}` : ""}`);
+        }
+        for (const rk of r.risks) console.log(`  Risk: ${rk}`);
+        if (r.decision) console.log(C.sig(`  note: ${r.decision}`));
+      }
+      return;
+    } finally { ledger.close(); }
   }
 
   const { cfg, ledger, foreman, commentator, growth } = await open(flags, ["task", "approve", "reject", "resume", "up", "status", "kaizen", "replay", "fork", "patch"].includes(cmd));
@@ -876,6 +916,43 @@ async function main() {
       console.log(`  builder:  ${d.builder}`);
       console.log(`  verifier: ${d.verifier}`);
       console.log(`  cascade:  ${d.escalationChain.map((e) => `T${e.tier}:${e.builder}`).join(" → ")}`);
+      return;
+    } finally { ledger.close(); }
+  }
+
+  if (cmd === "drive") {
+    const { driveFactory } = await import("./slice-driver");
+    const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+    const maxJobsRaw = typeof flags["max-jobs"] === "string" ? Number(flags["max-jobs"]) : 1;
+    const maxJobs = Number.isFinite(maxJobsRaw) && maxJobsRaw >= 1 ? Math.floor(maxJobsRaw) : 1;
+    try {
+      const results = await driveFactory(ledger, cfg, {
+        repo,
+        jobId: typeof flags.job === "string" ? flags.job : undefined,
+        maxJobs,
+        dryRun: !!flags.dry,
+        noMerge: !!flags["no-merge"],
+        noCi: !!flags["no-ci"],
+        ...(flags["allow-signature"] ? { noSignature: false } : {}),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(results, null, 2));
+        if (results.some((r) => r.status === "needs-human")) process.exitCode = 1;
+        return;
+      }
+      if (!results.length) {
+        console.log(C.dim(`No runnable jobs in ${join(repo, "factory", "backlog.md")} or ${join(repo, "factory", "board.json")}.`));
+        return;
+      }
+      for (const r of results) {
+        console.log(`${C.bold(r.jobId)} · ${r.status}${r.mergeCommit ? ` (${r.mergeCommit.slice(0, 10)})` : ""} · $${r.totalCostUsd.toFixed(2)}`);
+        for (const s of r.slices) {
+          console.log(`  ${s.id.padEnd(6)} T${s.tier} ${s.status.padEnd(11)} model=${s.model.padEnd(18)} lines=${String(s.lines).padStart(4)} gate=${s.gateTries} rev=${s.reviewTries}${s.escalations ? ` esc=${s.escalations}` : ""}`);
+        }
+        for (const rk of r.risks) console.log(`  Risk: ${rk}`);
+        if (r.decision) console.log(C.sig(`  needs-human: ${r.decision}`));
+      }
+      if (results.some((r) => r.status === "needs-human")) process.exitCode = 1;
       return;
     } finally { ledger.close(); }
   }
