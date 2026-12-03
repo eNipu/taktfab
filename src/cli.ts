@@ -925,6 +925,17 @@ async function main() {
     const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
     const maxJobsRaw = typeof flags["max-jobs"] === "string" ? Number(flags["max-jobs"]) : 1;
     const maxJobs = Number.isFinite(maxJobsRaw) && maxJobsRaw >= 1 ? Math.floor(maxJobsRaw) : 1;
+    const stopNarration = flags.json ? () => {} : ledger.on((e) => {
+      const t = e.ts.slice(11, 19);
+      const d = e.data ?? {};
+      if (e.type === "slice.plan.started") console.log(C.dim(`[${t}] ${e.run} plan started (${d.planner})`));
+      else if (e.type === "slice.plan.done") console.log(C.dim(`[${t}] ${e.run} plan ${d.ok ? "done" : "failed"} ($${Number(d.costUsd ?? 0).toFixed(2)}, ${Math.round(Number(d.ms ?? 0) / 1000)}s)`));
+      else if (e.type === "slice.dispatched") console.log(C.dim(`[${t}] ${e.run}/${d.slice} dispatched T${d.tier} builder=${d.builder} reviewer=${d.reviewer}`));
+      else if (e.type === "slice.escalated") console.log(C.sig(`[${t}] ${e.run}/${d.slice} escalated T${d.fromTier}→T${d.toTier} (${d.builder}): ${d.reason}`));
+      else if (e.type === "slice.gate") console.log(`${d.passed ? C.bold("✓") : C.sig("✗")} ${C.dim(`[${t}] ${e.run}/${d.slice} gate #${d.try}: ${d.passed ? "PASS" : "FAIL"} (${d.lines} lines)`)}`);
+      else if (e.type === "slice.review") console.log(`${d.verdict === "PASS" ? C.bold("✓") : C.sig("↻")} ${C.dim(`[${t}] ${e.run}/${d.slice} review #${d.round} (${d.reviewer}): ${d.verdict} → ${d.next}`)}`);
+      else if (e.type === "slice.done") console.log(C.bold(`[${t}] ${e.run}/${d.slice} done (model=${d.model}, lines=${d.lines}, $${Number(d.costUsd ?? 0).toFixed(2)})`));
+    });
     try {
       const results = await driveFactory(ledger, cfg, {
         repo,
@@ -954,7 +965,7 @@ async function main() {
       }
       if (results.some((r) => r.status === "needs-human")) process.exitCode = 1;
       return;
-    } finally { ledger.close(); }
+    } finally { stopNarration(); ledger.close(); }
   }
 
   if (cmd === "autopilot" || cmd === "next") {

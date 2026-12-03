@@ -434,19 +434,26 @@ Feature: ${featureText}
 Write \`spec.md\` (if missing), \`plan.json\`, and \`prompts/<slice-id>.md\` in \`factory/jobs/${jobId}/\`.${noSignature ? `\n\n${NO_SIGNATURE_RULE}` : ""}`;
 }
 
+const FILE_ONLY_HARNESSES = new Set(["claude-code", "claude-acp", "codex-acp", "gemini-cli"]);
+
 function buildSliceBuilderPrompt(
   repo: string,
   jobId: string,
   sliceId: string,
   noSignature: boolean,
+  harnessId: string,
   reworkFile?: { kind: "gate" | "review"; path: string; content: string },
 ): string {
   const agentRules = stripFrontmatter(readOptional(join(repo, ".claude", "agents", "builder.md")));
   const slicePrompt = readOptional(join(repo, "factory", "jobs", jobId, "prompts", `${sliceId}.md`));
-  const rework = reworkFile
-    ? `\n\n## Rework Required (${reworkFile.kind})\nRead and fix every failure from \`${reworkFile.path}\`:\n\`\`\`\n${tail(reworkFile.content, 3000)}\n\`\`\`\nAdd a new commit (do not amend) and append a \`## Rework\` section to \`factory/jobs/${jobId}/slices/${sliceId}/build.md\`.`
+  const isFileOnly = FILE_ONLY_HARNESSES.has(harnessId) || harnessId.startsWith("native:");
+  const runtimeNote = isFileOnly
+    ? `\n\n## Taktfab Driver Runtime Note\nYou are running in Taktfab's file-edit harness (no Bash/shell execution). Do NOT attempt to run \`cargo\`, \`rustfmt\`, \`git\`, or \`scripts/ci.sh\`, and do NOT report shell refusal as a blocker. Edit the allowed files directly in this worktree; Taktfab automatically runs \`cargo fmt --all\` (when \`Cargo.toml\` is present), creates the unsigned git commit, and runs \`factory/verify.py\` as soon as you finish.`
     : "";
-  return `${agentRules ? `${agentRules}\n\n---\n\n` : ""}${slicePrompt}${rework}${noSignature ? `\n\n${NO_SIGNATURE_RULE}` : ""}`;
+  const rework = reworkFile
+    ? `\n\n## Rework Required (${reworkFile.kind})\nRead and fix every failure from \`${reworkFile.path}\`:\n\`\`\`\n${tail(reworkFile.content, 3000)}\n\`\`\`\nApply the fix in this worktree${isFileOnly ? " (Taktfab will auto-format and commit it as a new unsigned commit)" : " and add a new commit (do not amend)"}.`
+    : "";
+  return `${agentRules ? `${agentRules}\n\n---\n\n` : ""}${slicePrompt}${runtimeNote}${rework}${noSignature ? `\n\n${NO_SIGNATURE_RULE}` : ""}`;
 }
 
 function buildSliceReviewerPrompt(
@@ -803,7 +810,7 @@ export async function driveFactoryJob(
           if (!skipInitialBuild) {
             const step = currentStep();
             const builder = resolveHarness(step.builder, "builder");
-            const prompt = buildSliceBuilderPrompt(repo, jobId, slice.id, noSig, rework);
+            const prompt = buildSliceBuilderPrompt(repo, jobId, slice.id, noSig, builder.id, rework);
             const beforeBuildRepo = await repoStatusMap(repo);
             const br: HarnessResult = await withCargoTargetEnv(repo, () => builder.run({
               role: "builder",
@@ -838,10 +845,13 @@ export async function driveFactoryJob(
               break;
             }
 
-            // Support file-edit-only harnesses (claude-code, acp, native) that cannot run `git commit`:
-            // if the builder left clean uncommitted edits in `worktree`, auto-commit them unsigned.
+            // Support file-edit-only harnesses (claude-code, acp, native) that cannot run `cargo fmt` or `git commit`:
+            // auto-format Rust workspaces deterministically and auto-commit clean worktree edits unsigned.
             const wtStatus = (await git(["status", "--porcelain"], worktree)).stdout.trim();
             if (wtStatus) {
+              if (existsSync(join(worktree, "Cargo.toml"))) {
+                await sh(["cargo", "fmt", "--all"], { cwd: worktree, timeoutMs: 60_000 });
+              }
               await gitOk(["add", "-A"], worktree);
               const msg = round === 1 && gTry === 1 ? `${slice.id}: ${slice.title}` : `${slice.id}: rework (${rework?.kind ?? "gate"})`;
               const cRes = await git(commitArgs(msg, noSig), worktree);
