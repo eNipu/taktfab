@@ -939,7 +939,7 @@ async function main() {
     const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
     const maxJobsRaw = typeof flags["max-jobs"] === "string" ? Number(flags["max-jobs"]) : 1;
     const maxJobs = Number.isFinite(maxJobsRaw) && maxJobsRaw >= 1 ? Math.floor(maxJobsRaw) : 1;
-    const stopNarration = flags.json ? () => {} : ledger.on((e) => {
+    const stopNarration = flags.json ? () => {} : ledger.subscribe((e) => {
       const t = e.ts.slice(11, 19);
       const d = e.data ?? {};
       if (e.type === "slice.plan.started") console.log(C.dim(`[${t}] ${e.run} plan started (${d.planner})`));
