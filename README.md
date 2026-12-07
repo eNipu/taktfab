@@ -166,6 +166,11 @@ With `runtime.agents.in_bay: true` and the docker or apple-container driver, eve
 | `codex-acp` | `codex-acp` over ACP, in its `auto` preset | Your Codex login; Taktfab answers its permission requests |
 | `gemini-cli` | `gemini --acp` | Your Google login; Taktfab serves its file reads and writes |
 | `claude-acp` | `claude-agent-acp` over ACP | Your Claude login; needs `npm install -g @agentclientprotocol/claude-agent-acp`. Its model is chosen through the session (`claude-acp@<model>`), and the ledger records the model that actually answered |
+| `hermes-acp` | `hermes-acp` | Uses the model provider and tools configured in Hermes |
+| `junie-acp` | `junie --acp=true` | Requires a Junie login |
+| `qoder-acp` | `qodercli --acp` | Requires Qoder model access |
+| `commandcode-acp` | `commandcode acp` | Requires a Command Code login |
+| `pi@<model>` | `pi --print --mode json` | Uses Pi’s configured provider with file tools enabled. Accepts provider/model IDs such as `pi@deepseek/deepseek-v4-pro` |
 | `opencode[:model]` | `opencode run --standalone -m <model>` | Any OpenCode model, e.g. `opencode:ollama/qwen3-coder:30b` for fully local |
 
 Any spec takes a model as `spec@model`, for example `codex-acp@gpt-5.5`. Override per task with `--tester` and `--builder`. If both come from the same model family, lint warns (PY010). A vendor CLI pointed at another family's model (Codex at a local Qwen, say) counts as that model's family.

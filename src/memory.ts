@@ -22,17 +22,19 @@ import { CogneeIndex } from "./cognee";
 import { Mem0Index, type MemoryIndex } from "./mem0";
 import { sanitizeUntrusted } from "./sanitize";
 
-export type Scope = "agent" | "project" | "org";
+export type Scope = "session" | "shared-session" | "agent" | "project" | "org";
 export type Trust = "human" | "evidence" | "model";
 export const TRUST_WEIGHT: Record<Trust, number> = { human: 1, evidence: 0.8, model: 0.5 };
 
 export interface Memory {
   id: string;
   scope: Scope;
-  /** For agent scope: the role it is for. */
+  /** For agent or private session scope: the role it is for. */
   role?: string;
   /** For project scope: the project key (see projectKey). */
   project?: string;
+  /** For session / shared-session scope: the active job or session ID. */
+  sessionId?: string;
   trust: Trust;
   provenance: { run?: string; by: string; evidence: string[] };
   created: string;
@@ -55,7 +57,16 @@ export interface MemoryConfig {
 
 export interface Written { id: string; path: string; pending: boolean; duplicateOf?: string; why?: string; indexError?: string }
 
-export interface Recalled { memories: Array<Memory & { score: number }>; tokens: number; text: string }
+export interface Recalled {
+  memories: Array<Memory & { score: number }>;
+  tokens: number;
+  text: string;
+  byTier?: {
+    session: Array<Memory & { score: number }>;
+    sharedSession: Array<Memory & { score: number }>;
+    persistent: Array<Memory & { score: number }>;
+  };
+}
 
 const STOP = new Set("the and for with that this from into when then than are was were will not but you your its it's has have had can should would could must use used using only also each any all one two our out about after before over make made".split(" "));
 
@@ -75,7 +86,7 @@ export function parseMemory(src: string, path = "?"): Memory {
   if (!m) throw new Error(`${path}: no front matter`);
   const fm: any = Bun.YAML.parse(m[1]!) ?? {};
   return {
-    id: String(fm.id ?? basename(path, ".md")), scope: fm.scope, role: fm.role, project: fm.project,
+    id: String(fm.id ?? basename(path, ".md")), scope: fm.scope, role: fm.role, project: fm.project, sessionId: fm.sessionId,
     trust: (["human", "evidence", "model"].includes(fm.trust) ? fm.trust : "model") as Trust,
     provenance: { run: fm.provenance?.run, by: String(fm.provenance?.by ?? "unknown"), evidence: fm.provenance?.evidence ?? [] },
     created: String(fm.created ?? ""), expires: fm.expires ? String(fm.expires) : undefined,
@@ -89,7 +100,11 @@ export function renderMemory(m: Memory): string {
   return `---\n${Bun.YAML.stringify(clean, null, 2).trim()}\n---\n${text.trim()}\n`;
 }
 
-export function memoryPath(m: Pick<Memory, "id" | "scope" | "role" | "project">): string {
+const safeSeg = (s: string) => s.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 80) || "default";
+
+export function memoryPath(m: Pick<Memory, "id" | "scope" | "role" | "project" | "sessionId">): string {
+  if (m.scope === "session") return `session/${safeSeg(m.sessionId ?? "default")}/role-${safeSeg(m.role ?? "any")}/${m.id}.md`;
+  if (m.scope === "shared-session") return `session/${safeSeg(m.sessionId ?? "default")}/shared/${m.id}.md`;
   if (m.scope === "agent") return `agent/${m.role ?? "any"}/${m.id}.md`;
   if (m.scope === "project") return `project/${m.project ?? "unknown"}/${m.id}.md`;
   return `org/${m.id}.md`;
@@ -118,9 +133,9 @@ export class Cortex {
   }
 
   /** Relevance from the index, or null to fall back to BM25. */
-  async indexScores(query: string, role?: string, project?: string): Promise<Map<string, number> | null> {
+  async indexScores(query: string, role?: string, project?: string, sessionId?: string): Promise<Map<string, number> | null> {
     if (!this.index) return null;
-    try { return await this.index.search(query, { role, project }); } catch (e: any) {
+    try { return await this.index.search(query, { role, project, sessionId }); } catch (e: any) {
       this.indexError = `${this.index.name}: ${String(e?.message ?? e).slice(0, 200)}`;
       return null;
     }
@@ -161,7 +176,7 @@ export class Cortex {
         }
       }
     };
-    for (const s of ["agent", "project", "org"]) walk(join(this.cfg.dir, s));
+    for (const s of ["session", "agent", "project", "org"]) walk(join(this.cfg.dir, s));
     return out;
   }
 
@@ -173,16 +188,21 @@ export class Cortex {
       const text = clean.text.trim();
       if (!text) throw new Error("empty memory");
       if (hasSecret(text)) throw new Error("PY003: this memory looks like it contains a secret; it was not saved");
-      const m: Memory = { ...input, id: input.id ?? shortId("m"), text, tags: input.tags ?? [], created: new Date().toISOString() };
+      const isSession = input.scope === "session" || input.scope === "shared-session";
+      const defaultExpires = isSession && !input.expires
+        ? new Date(Date.now() + 7 * 86_400_000).toISOString()
+        : input.expires;
+      const m: Memory = { ...input, id: input.id ?? shortId("m"), text, tags: input.tags ?? [], created: new Date().toISOString(), ...(defaultExpires ? { expires: defaultExpires } : {}) };
       if (m.scope === "agent" && !m.role) throw new Error("an agent-scope memory needs a role");
       if (m.scope === "project" && !m.project) throw new Error("a project-scope memory needs a project");
+      if (isSession && !m.sessionId) throw new Error(`a ${m.scope}-scope memory needs a sessionId`);
 
-      const dup = this.all().find((x) => x.scope === m.scope && x.role === m.role && x.project === m.project && similar(x.text, m.text) >= 0.8);
+      const dup = this.all().find((x) => x.scope === m.scope && x.role === m.role && x.project === m.project && x.sessionId === m.sessionId && similar(x.text, m.text) >= 0.8);
       if (dup) return { id: dup.id, path: memoryPath(dup), pending: false, duplicateOf: dup.id };
 
       const why = m.trust !== "human" && m.scope === "org" ? "org memory needs a person"
         : clean.suspicious.length ? "looks like a prompt injection"
-        : m.trust === "model" && this.cfg.untrustedWrites === "review" ? "written by a model"
+        : !isSession && m.trust === "model" && this.cfg.untrustedWrites === "review" ? "written by a model"
         : undefined;
       const path = memoryPath(m);
       const msg = `memory: ${m.scope} ${m.id} (${m.trust}${m.provenance.run ? `, run ${m.provenance.run}` : ""})\n\n${tail(m.text, 300)}`;
@@ -272,20 +292,27 @@ export class Cortex {
     });
   }
 
-  /** The memories for one role on one task, by relevance × recency × trust, packed under the token budget. */
-  recall(q: { query: string; role?: string; project?: string; budgetTokens?: number; now?: Date; relevance?: Map<string, number> | null }): Recalled {
+  /** The memories for one role on one task/session, across private session, shared-session, and persistent memory, packed under the token budget. */
+  recall(q: { query: string; role?: string; project?: string; sessionId?: string; budgetTokens?: number; now?: Date; relevance?: Map<string, number> | null }): Recalled {
     const now = q.now ?? new Date();
     const pool = this.all().filter((m) =>
       (!m.expires || new Date(m.expires) > now)
-      && (m.scope === "org" || (m.scope === "project" && m.project === q.project) || (m.scope === "agent" && m.role === q.role)));
+      && (
+        m.scope === "org"
+        || (m.scope === "project" && m.project === q.project)
+        || (m.scope === "agent" && m.role === q.role)
+        || (m.scope === "shared-session" && !!q.sessionId && m.sessionId === q.sessionId)
+        || (m.scope === "session" && !!q.sessionId && m.sessionId === q.sessionId && (!m.role || m.role === q.role))
+      ));
     // The index's semantic scores when there are any, BM25 otherwise.
     const rel = q.relevance ? pool.map((m) => q.relevance!.get(m.id) ?? 0) : bm25(tokens(q.query), pool.map((m) => tokens(`${m.text} ${m.tags.join(" ")}`)));
     const top = Math.max(0, ...rel);
     const scored = pool.map((m, i) => {
       const ageDays = Math.max(0, (now.getTime() - new Date(m.created).getTime()) / 86_400_000);
       const recency = Math.max(0.3, Math.exp(-ageDays / 90));
+      const tierBoost = m.scope === "session" ? 1.25 : m.scope === "shared-session" ? 1.15 : 1.0;
       // A floor on relevance, so a project convention with no word in common still has a chance.
-      return { ...m, score: (0.15 + (top ? rel[i]! / top : 0)) * recency * TRUST_WEIGHT[m.trust] };
+      return { ...m, score: (0.15 + (top ? rel[i]! / top : 0)) * recency * TRUST_WEIGHT[m.trust] * tierBoost };
     }).sort((a, b) => b.score - a.score);
     const budget = q.budgetTokens ?? this.cfg.budgetTokens;
     const chosen: typeof scored = [];
@@ -296,11 +323,29 @@ export class Cortex {
       chosen.push(m);
       used += cost;
     }
-    return { memories: chosen, tokens: used, text: chosen.map(line).join("\n") };
+    const byTier = {
+      session: chosen.filter((m) => m.scope === "session"),
+      sharedSession: chosen.filter((m) => m.scope === "shared-session"),
+      persistent: chosen.filter((m) => m.scope === "agent" || m.scope === "project" || m.scope === "org"),
+    };
+    return { memories: chosen, tokens: used, text: chosen.map(line).join("\n"), byTier };
+  }
+
+  /** Format recalled memories into clean Session / Shared Session / Persistent prompt sections. */
+  formatRecallForPrompt(r: Recalled): string {
+    if (!r.memories.length) return "";
+    const sections: string[] = [];
+    const sess = r.byTier?.session ?? [];
+    const shared = r.byTier?.sharedSession ?? [];
+    const pers = r.byTier?.persistent ?? [];
+    if (sess.length) sections.push(`### Session Memory (private to this role/session)\n${sess.map(line).join("\n")}`);
+    if (shared.length) sections.push(`### Shared Session Memory (handoffs across agents in this job)\n${shared.map(line).join("\n")}`);
+    if (pers.length) sections.push(`### Persistent Memory (project, role & org knowledge)\n${pers.map(line).join("\n")}`);
+    return sections.length ? `## Factory Memory (Cortex)\n${sections.join("\n\n")}` : r.text;
   }
 }
 
-const line = (m: Memory) => `- [${m.id} · ${m.scope}${m.role ? `:${m.role}` : ""} · ${m.trust}] ${m.text.replace(/\s+/g, " ")}`;
+const line = (m: Memory) => `- [${m.id} · ${m.scope}${m.sessionId ? `@${m.sessionId}` : ""}${m.role ? `:${m.role}` : ""} · ${m.trust}] ${m.text.replace(/\s+/g, " ")}`;
 
 export function similar(a: string, b: string): number {
   const x = new Set(tokens(a)), y = new Set(tokens(b));

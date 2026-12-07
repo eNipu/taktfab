@@ -7,6 +7,7 @@
 // zero-signature commit enforcement.
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import { projectBrain, rankCandidatesWithBrain } from "./brain";
 import { commitArgs, mergeArgs, NO_SIGNATURE_RULE, verifyCommitClean, verifyCommitRange } from "./commit-policy";
 import type { Config } from "./config";
 import { type ComplexityTier, dispatchTask } from "./dispatcher";
@@ -14,6 +15,7 @@ import { fitnessRows } from "./fitness";
 import { redact } from "./guards";
 import { familyOf, type Harness, type HarnessResult, makeHarness, parseArm } from "./harness";
 import type { Ledger } from "./ledger";
+import { Cortex, type Memory, projectKey } from "./memory";
 import { git, gitOk, sh, tail } from "./proc";
 import { isLimited, parseReset, poolOf, quotaStatus } from "./quota";
 
@@ -64,7 +66,7 @@ export interface SliceDispatch {
   tier: ComplexityTier;
   builder: string;
   reviewer: string;
-  escalationChain: Array<{ tier: ComplexityTier; builder: string; reviewer: string }>;
+  escalationChain: Array<{ tier: ComplexityTier; builder: string; reviewer: string; builderCandidates?: string[]; reviewerCandidates?: string[] }>;
   reasons: string[];
 }
 
@@ -122,6 +124,8 @@ export interface DriveOptions {
   makeHarness?: (arm: string, role: "planner" | "builder" | "reviewer") => Harness;
   /** Optional custom verify.py command runner override (for tests). */
   runGate?: (repo: string, jobId: string, sliceId: string, base: string, noCi: boolean) => Promise<{ code: number; output: string }>;
+  /** Optional Cortex instance for session, shared-session, and persistent memory (defaults to cfg.memory when enabled). */
+  cortex?: Cortex | null;
   /** Optional custom board.py command runner override. */
   runBoard?: (repo: string, args: string[]) => Promise<void>;
 }
@@ -337,25 +341,107 @@ function commercializeArm(arm: string, commercial: boolean): string {
   return arm;
 }
 
-/** Select planner arm while respecting active quota limits (falls back to Codex/Gemini if preferred pool is limited). */
-export function selectPlannerArm(cfg: Config, ledger: Ledger): string {
+/** Probe which candidate arms are actually installed & connected on this machine (OpenCode models checked via `opencode models`). */
+export async function probeAvailableArms(arms: string[], cfg: Config): Promise<Set<string>> {
+  const unique = [...new Set(arms.filter(Boolean))];
+  const available = new Set<string>();
+  const harnessOk = new Map<string, boolean>();
+  let openCodeModels: Set<string> | null | undefined;
+  const hasExplicitLocal = Boolean(cfg.raw?.providers?.local);
+
+  const loadOpenCodeModels = async (): Promise<Set<string> | null> => {
+    if (openCodeModels !== undefined) return openCodeModels;
+    const r = await sh(["opencode", "models"], { timeoutMs: 10_000 });
+    if (r.code !== 0) { openCodeModels = null; return null; }
+    openCodeModels = new Set(r.stdout.split("\n").map((l) => l.trim()).filter((l) => l.includes("/")));
+    return openCodeModels;
+  };
+
+  for (const arm of unique) {
+    const { harness, model } = parseArm(arm);
+    if (!hasExplicitLocal && /^opencode:(ollama|lmstudio)\//i.test(arm)) continue;
+    let baseKey = harness;
+    if (harness.startsWith("opencode:")) baseKey = "opencode";
+    else if (harness.startsWith("native:")) baseKey = "native";
+    if (!harnessOk.has(baseKey)) {
+      try {
+        harnessOk.set(baseKey, await makeHarness(arm).available());
+      } catch {
+        harnessOk.set(baseKey, false);
+      }
+    }
+    if (!harnessOk.get(baseKey)) continue;
+    if (harness.startsWith("opencode:") || harness === "opencode") {
+      const m = model ?? harness.split(":").slice(1).join(":");
+      if (m) {
+        const listed = await loadOpenCodeModels();
+        if (listed && !listed.has(m)) continue;
+      }
+    }
+    available.add(arm);
+  }
+  return available;
+}
+
+/** Collect all configured + built-in candidate arms so availability can be probed once per job. */
+function collectAllCandidateArms(cfg: Config): string[] {
+  const out: string[] = [];
+  for (const k of [0, 1, 2] as const) {
+    const t = cfg.autopilot.tiers?.[k];
+    if (!t) continue;
+    if (t.planner) out.push(t.planner);
+    if (t.builder) out.push(t.builder);
+    if (t.tester) out.push(t.tester);
+    if (t.verifier) out.push(t.verifier);
+    if (t.fallbackTester) out.push(t.fallbackTester);
+    if (t.candidates) out.push(...t.candidates);
+    if (t.reviewerCandidates) out.push(...t.reviewerCandidates);
+  }
+  out.push(
+    "codex@gpt-6.2-sol:medium", "codex-acp@gpt-5.4", "codex-acp",
+    "vibe-acp@mistral-large-4-0:high", "vibe-acp@mistral-large-4-0:medium", "vibe-acp@mistral-medium-latest", "vibe-acp@zai-glm-5-3-flash-vibe-free",
+    "opencode:opencode/deepseek-v4.1-flash-free", "opencode:opencode-go/deepseek-v4.1-flash", "opencode:opencode-go/qwen3.8-max", "opencode:opencode-go/qwen4-max", "opencode:opencode-go/deepseek-v4-pro",
+    "agy-acp@gemini-4-neon-medium", "gemini-cli", "claude-code@opus", "claude-code@sonnet", "claude-code@haiku",
+  );
+  return [...new Set(out)];
+}
+
+function factoryAllowedArms(cfg: Config): Set<string> | undefined {
+  const configured = cfg.raw?.routing?.allowed_arms;
+  return Array.isArray(configured) ? new Set(configured.map(String)) : undefined;
+}
+
+/** Ranked list of planner arms respecting active quota limits and live availability. */
+export function selectPlannerCandidates(cfg: Config, ledger: Ledger, available?: Set<string>): string[] {
   const limitedPools = new Set(
     quotaStatus(ledger, cfg.quotas).filter((q) => q.limitedUntil).map((q) => q.pool),
   );
   const preferred = cfg.autopilot.tiers?.[2]?.planner ?? (cfg.commercial ? "claude-code@api:opus" : "claude-code@opus");
-  const candidates = [
+  const configuredExtras = cfg.autopilot.tiers?.[2]?.candidates ?? [];
+  const raw = [...new Set([
     preferred,
-    ...["codex-acp@gpt-5.4", "codex-acp", "gemini-cli"].map((a) => commercializeArm(a, cfg.commercial)),
-  ];
-  for (const cand of candidates) {
+    ...configuredExtras,
+    ...["codex-acp@gpt-5.4", "codex@gpt-6.2-sol:medium", "vibe-acp@mistral-large-4-0:high", "opencode:opencode-go/qwen4-max", "agy-acp@gemini-4-neon-medium", "codex-acp", "gemini-cli"].map((a) => commercializeArm(a, cfg.commercial)),
+  ])];
+  const allowed = factoryAllowedArms(cfg);
+  const candidates = raw.filter((cand) => !allowed || allowed.has(cand));
+  const usable = candidates.filter((cand) => {
     const c = parseArm(cand);
-    if (!limitedPools.has(poolOf(c.harness, c.model, c.model?.startsWith("api:")).pool)) return cand;
-  }
-  return preferred;
+    if (limitedPools.has(poolOf(c.harness, c.model, c.model?.startsWith("api:")).pool)) return false;
+    if (available && !available.has(cand)) return false;
+    return true;
+  });
+  return usable.length ? usable : candidates.slice(0, 1);
 }
 
-/** Map a `plan.json` slice (`tier`, `risk`, `allow`, `title`) through Taktfab's Central Dispatcher + Quota Tracker. */
-export function dispatchSlice(slice: SliceSpec, cfg: Config, ledger: Ledger): SliceDispatch {
+/** Select planner arm while respecting active quota limits (falls back to Codex/Mistral/OpenCode/Gemini if preferred pool is limited). */
+export function selectPlannerArm(cfg: Config, ledger: Ledger, available?: Set<string>): string {
+  return selectPlannerCandidates(cfg, ledger, available)[0]!;
+}
+
+/** Map a `plan.json` slice (`tier`, `risk`, `allow`, `title`) through Taktfab's Central Dispatcher + Quota & Availability Tracker. */
+export function dispatchSlice(slice: SliceSpec, cfg: Config, ledger: Ledger, available?: Set<string>): SliceDispatch {
+  const allowed = factoryAllowedArms(cfg);
   const forced: ComplexityTier =
     slice.tier === "hard" || slice.risk === "high"
       ? 2
@@ -374,7 +460,7 @@ export function dispatchSlice(slice: SliceSpec, cfg: Config, ledger: Ledger): Sl
     commercial: cfg.commercial,
   });
 
-  // Check active subscription quota pools so we avoid dispatching into an exhausted window (5h/24h/weekly)
+  // Check active subscription/free-tier quota pools so we avoid dispatching into an exhausted window
   const limitedPools = new Set(
     quotaStatus(ledger, cfg.quotas).filter((q) => q.limitedUntil).map((q) => q.pool),
   );
@@ -383,47 +469,65 @@ export function dispatchSlice(slice: SliceSpec, cfg: Config, ledger: Ledger): Sl
     return limitedPools.has(poolOf(c.harness, c.model, c.model?.startsWith("api:")).pool);
   };
   const hasExplicitLocal = Boolean(cfg.raw?.providers?.local);
-  const isUsableFallback = (arm: string): boolean => {
+  const isUsable = (arm: string): boolean => {
+    if (allowed && !allowed.has(arm)) return false;
     if (isPoolLimited(arm)) return false;
-    if (!hasExplicitLocal && /^opencode:ollama\//i.test(arm)) return false;
+    if (!hasExplicitLocal && /^opencode:(ollama|lmstudio)\//i.test(arm)) return false;
+    if (available && !available.has(arm)) return false;
     return true;
   };
 
   const fallbackArmsForTier = (tier: ComplexityTier): string[] => {
     const raw = tier === 0
-      ? ["gemini-cli", "codex-acp", "claude-code@haiku"]
+      ? ["gemini-cli", "codex-acp", "opencode:opencode/deepseek-v4.1-flash-free", "vibe-acp@zai-glm-5-3-flash-vibe-free", "opencode:opencode-go/deepseek-v4.1-flash", "vibe-acp@mistral-medium-latest", "agy-acp@gemini-4-neon-medium", "claude-code@haiku"]
       : tier === 1
-        ? ["codex-acp", "gemini-cli", "claude-code@sonnet"]
-        : ["codex-acp@gpt-5.4", "gemini-cli", "claude-code@opus"];
+        ? ["codex-acp", "gemini-cli", "codex@gpt-6.2-sol:medium", "vibe-acp@mistral-large-4-0:medium", "opencode:opencode-go/qwen3.8-max", "agy-acp@gemini-4-neon-medium", "claude-code@sonnet"]
+        : ["codex-acp@gpt-5.4", "gemini-cli", "codex@gpt-6.2-sol:medium", "vibe-acp@mistral-large-4-0:high", "opencode:opencode-go/qwen4-max", "agy-acp@gemini-4-neon-medium", "claude-code@opus"];
     return raw.map((a) => commercializeArm(a, cfg.commercial));
   };
 
-  const pickBuilder = (tier: ComplexityTier, preferred: string, alt1: string, alt2: string): string => {
-    if (!isPoolLimited(preferred)) return preferred;
-    for (const cand of [alt1, alt2, ...fallbackArmsForTier(tier)]) {
-      if (isUsableFallback(cand)) return cand;
-    }
-    return preferred;
+  const pickBuilders = (tier: ComplexityTier, preferred: string, extras: string[], alt1: string, alt2: string): { primary: string[]; fallback: string[] } => {
+    const configured = [...new Set([preferred, ...extras, alt1, alt2])];
+    const primary = configured.filter(isUsable);
+    const seen = new Set(primary);
+    const fallback = fallbackArmsForTier(tier).filter((a) => !seen.has(a) && isUsable(a));
+    if (primary.length > 0) return { primary, fallback: extras.length > 0 ? [] : fallback };
+    return fallback.length ? { primary: fallback, fallback: [] } : { primary: [preferred], fallback: [] };
   };
 
-  const pickCrossFamily = (tier: ComplexityTier, builderArm: string, preferred: string, fallback: string): string => {
+  const pickCrossFamilyList = (tier: ComplexityTier, builderArm: string, preferredList: string[], explicit = false): string[] => {
     const b = parseArm(builderArm);
     const bFam = familyOf(b.harness, b.model);
-    for (const cand of [preferred, fallback, ...fallbackArmsForTier(tier)]) {
+    const filterCross = (list: string[]) => list.filter((cand) => {
       const c = parseArm(cand);
-      if (familyOf(c.harness, c.model) === bFam) continue;
-      if (!isUsableFallback(cand)) continue;
-      return cand;
-    }
-    return preferred;
+      if (familyOf(c.harness, c.model) === bFam) return false;
+      return isUsable(cand);
+    });
+    const primary = filterCross([...new Set(preferredList)]);
+    if (primary.length > 0 && explicit) return primary;
+    const seen = new Set(primary);
+    const fallback = filterCross(fallbackArmsForTier(tier)).filter((a) => !seen.has(a));
+    const usable = [...primary, ...fallback];
+    return usable.length ? usable : [preferredList[0] ?? fallbackArmsForTier(tier)[0]!];
   };
 
+  const brain = projectBrain(ledger, cfg);
+  const brainReasons: string[] = [];
+
   const chain = d.escalationChain.map((step) => {
-    const builder = pickBuilder(step.tier, step.builder, step.verifier, step.tester);
+    const { primary, fallback } = pickBuilders(step.tier, step.builder, step.builderCandidates, step.verifier, step.tester);
+    const ranked = rankCandidatesWithBrain(primary, `slice/T${step.tier}`, brain, cfg);
+    if (ranked.reason && step.tier === d.escalationChain[0]!.tier) brainReasons.push(ranked.reason);
+    const builderCandidates = [...ranked.ordered, ...fallback];
+    const builder = builderCandidates[0]!;
+    const revBase = step.reviewerCandidates.length ? step.reviewerCandidates : [step.verifier, step.tester];
+    const reviewerCandidates = pickCrossFamilyList(step.tier, builder, revBase, step.reviewerCandidates.length > 0);
     return {
       tier: step.tier,
       builder,
-      reviewer: pickCrossFamily(step.tier, builder, step.verifier, step.tester),
+      reviewer: reviewerCandidates[0]!,
+      builderCandidates,
+      reviewerCandidates,
     };
   });
 
@@ -434,7 +538,7 @@ export function dispatchSlice(slice: SliceSpec, cfg: Config, ledger: Ledger): Sl
     builder: first.builder,
     reviewer: first.reviewer,
     escalationChain: chain,
-    reasons: [`plan.json tier=${slice.tier ?? "standard"} risk=${slice.risk ?? "normal"}`, ...d.assessment.reasons],
+    reasons: [`plan.json tier=${slice.tier ?? "standard"} risk=${slice.risk ?? "normal"}`, ...brainReasons, ...d.assessment.reasons],
   };
 }
 
@@ -456,16 +560,16 @@ function stripFrontmatter(md: string): string {
   return md.replace(/^---\n[\s\S]*?\n---\n*/, "").trim();
 }
 
-function buildPlannerPrompt(repo: string, jobId: string, featureText: string, noSignature: boolean): string {
+function buildPlannerPrompt(repo: string, jobId: string, featureText: string, noSignature: boolean, memoryBlock = ""): string {
   const agentRules = stripFrontmatter(readOptional(join(repo, ".claude", "agents", "planner.md")));
   return `${agentRules || "You are the Planner. Write spec.md, plan.json, and prompts/<slice>.md."}
 
 Job: \`${jobId}\`
 Feature: ${featureText}
-Write \`spec.md\` (if missing), \`plan.json\`, and \`prompts/<slice-id>.md\` in \`factory/jobs/${jobId}/\`.${noSignature ? `\n\n${NO_SIGNATURE_RULE}` : ""}`;
+Write \`spec.md\` (if missing), \`plan.json\`, and \`prompts/<slice-id>.md\` in \`factory/jobs/${jobId}/\`.${memoryBlock ? `\n\n${memoryBlock}` : ""}${noSignature ? `\n\n${NO_SIGNATURE_RULE}` : ""}`;
 }
 
-const FILE_ONLY_HARNESSES = new Set(["claude-code", "claude-acp", "codex-acp", "gemini-cli"]);
+const FILE_ONLY_HARNESSES = new Set(["droid", "claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli", "agy-acp", "vibe-acp", "vibe-api-acp", "pi"]);
 
 function buildSliceBuilderPrompt(
   repo: string,
@@ -474,6 +578,7 @@ function buildSliceBuilderPrompt(
   noSignature: boolean,
   harnessId: string,
   reworkFile?: { kind: "gate" | "review"; path: string; content: string },
+  memoryBlock = "",
 ): string {
   const agentRules = stripFrontmatter(readOptional(join(repo, ".claude", "agents", "builder.md")));
   const slicePrompt = readOptional(join(repo, "factory", "jobs", jobId, "prompts", `${sliceId}.md`));
@@ -484,7 +589,7 @@ function buildSliceBuilderPrompt(
   const rework = reworkFile
     ? `\n\n## Rework Required (${reworkFile.kind})\nRead and fix every failure from \`${reworkFile.path}\`:\n\`\`\`\n${tail(reworkFile.content, 3000)}\n\`\`\`\nApply the fix in this worktree${isFileOnly ? " (Taktfab will auto-format and commit it as a new unsigned commit)" : " and add a new commit (do not amend)"}.`
     : "";
-  return `${agentRules ? `${agentRules}\n\n---\n\n` : ""}${slicePrompt}${runtimeNote}${rework}${noSignature ? `\n\n${NO_SIGNATURE_RULE}` : ""}`;
+  return `${agentRules ? `${agentRules}\n\n---\n\n` : ""}${slicePrompt}${memoryBlock ? `\n\n${memoryBlock}` : ""}${runtimeNote}${rework}${noSignature ? `\n\n${NO_SIGNATURE_RULE}` : ""}`;
 }
 
 function buildSliceReviewerPrompt(
@@ -493,6 +598,7 @@ function buildSliceReviewerPrompt(
   sliceId: string,
   base: string,
   diffText: string,
+  memoryBlock = "",
 ): string {
   const agentRules = stripFrontmatter(readOptional(join(repo, ".claude", "agents", "reviewer.md")));
   const outPath = `factory/jobs/${jobId}/slices/${sliceId}/review.md`;
@@ -500,12 +606,98 @@ function buildSliceReviewerPrompt(
 
 Job: \`${jobId}\`, slice: \`${sliceId}\`, base: \`${base}\`.
 Read \`factory/jobs/${jobId}/prompts/${sliceId}.md\`, \`factory/jobs/${jobId}/slices/${sliceId}/build.md\`, and \`factory/jobs/${jobId}/slices/${sliceId}/gate.md\`.
-Write ONLY \`${outPath}\` (do NOT edit any other file in the repository) and end with \`VERDICT: PASS | CHANGES\` and \`NEXT: human | builder | planner\`.
+Write ONLY \`${outPath}\` (do NOT edit any other file in the repository) and end with \`VERDICT: PASS | CHANGES\` and \`NEXT: human | builder | planner\`.${memoryBlock ? `\n\n${memoryBlock}` : ""}
 
 ## Diff (\`${base}..HEAD\`)
 \`\`\`diff
 ${tail(diffText, 16_000)}
 \`\`\``;
+}
+
+// ---------- Cortex + Cognee Session, Shared-Session & Persistent Memory Helpers ----------
+
+async function recallMemoryBlock(
+  cortex: Cortex | null,
+  ledger: Ledger,
+  q: { jobId: string; role: string; project: string; sessionId: string; query: string },
+): Promise<string> {
+  if (!cortex) return "";
+  try {
+    const relevance = await cortex.indexScores(q.query, q.role, q.project, q.sessionId);
+    const rec = cortex.recall({ query: q.query, role: q.role, project: q.project, sessionId: q.sessionId, relevance });
+    if (!rec.memories.length) return "";
+    ledger.append(q.jobId, "memory.recalled", {
+      role: q.role,
+      sessionId: q.sessionId,
+      ids: rec.memories.map((m) => m.id),
+      tokens: rec.tokens,
+      index: relevance ? (cortex.index?.name ?? "index") : "bm25",
+      tiers: {
+        session: rec.byTier?.session.length ?? 0,
+        sharedSession: rec.byTier?.sharedSession.length ?? 0,
+        persistent: rec.byTier?.persistent.length ?? 0,
+      },
+    });
+    return cortex.formatRecallForPrompt(rec);
+  } catch {
+    return "";
+  }
+}
+
+async function rememberSafe(
+  cortex: Cortex | null,
+  ledger: Ledger,
+  jobId: string,
+  input: Omit<Memory, "id" | "created" | "tags"> & { tags?: string[] },
+): Promise<void> {
+  if (!cortex) return;
+  try {
+    const w = await cortex.remember(input);
+    if (!w.duplicateOf) {
+      ledger.append(jobId, "memory.written", {
+        id: w.id,
+        scope: input.scope,
+        role: input.role,
+        sessionId: input.sessionId,
+        pending: w.pending,
+        ...(w.indexError ? { indexError: w.indexError } : {}),
+      });
+    }
+  } catch { /* never fail a build on secret/empty memory guard */ }
+}
+
+/** Seed existing `factory/lessons.md` entries into persistent Cortex (+ Cognee) project & role memory. */
+export async function seedLessonsToCortex(cortex: Cortex, lessonsPath: string, project: string): Promise<number> {
+  if (!existsSync(lessonsPath)) return 0;
+  const raw = readFileSync(lessonsPath, "utf8").replace(/\r\n/g, "\n");
+  let added = 0;
+  for (const line of raw.split("\n")) {
+    const m = /^- L(\d+)\s+\[([^\]]+)\]\s+(.+)$/.exec(line.trim());
+    if (!m) continue;
+    const tag = m[2]!.trim().toLowerCase();
+    const body = m[3]!.trim();
+    const wProj = await cortex.remember({
+      scope: "project",
+      project,
+      trust: "evidence",
+      provenance: { by: "lessons-seed", evidence: [`lessons.md#L${m[1]}`] },
+      tags: ["lesson", tag, `L${m[1]}`],
+      text: `[${tag}] ${body}`,
+    });
+    if (!wProj.duplicateOf) added++;
+    if (["builder", "reviewer", "planner"].includes(tag)) {
+      const wRole = await cortex.remember({
+        scope: "agent",
+        role: tag,
+        trust: "evidence",
+        provenance: { by: "lessons-seed", evidence: [`lessons.md#L${m[1]}`] },
+        tags: ["lesson", tag, `L${m[1]}`],
+        text: body,
+      });
+      if (!wRole.duplicateOf) added++;
+    }
+  }
+  return added;
 }
 
 /** Parse `git status --porcelain` into a Map<path, statusCode> for before/after drift checks. */
@@ -616,8 +808,14 @@ export async function driveFactoryJob(
   const noSig = opts.noSignature ?? (cfg.raw?.commits?.no_signature !== false);
   const runBoard = opts.runBoard ?? defaultRunBoard;
   const runGate = opts.runGate ?? defaultRunGate;
-  const resolveHarness = (arm: string, role: "planner" | "builder" | "reviewer") =>
-    opts.makeHarness ? opts.makeHarness(arm, role) : makeHarness(arm);
+  const allowed = factoryAllowedArms(cfg);
+  const resolveHarness = (arm: string, role: "planner" | "builder" | "reviewer") => {
+    if (allowed && !allowed.has(arm)) throw new Error(`factory routing does not allow ${arm}`);
+    return opts.makeHarness ? opts.makeHarness(arm, role) : makeHarness(arm);
+  };
+  // Probe live binary + OpenCode model connectivity once per job (skipped when tests inject makeHarness)
+  const candidateArms = collectAllCandidateArms(cfg).filter((arm) => !allowed || allowed.has(arm));
+  const availableArms = opts.makeHarness ? undefined : await probeAvailableArms(candidateArms, cfg);
 
   const board = readBoard(repo);
   const backlogPath = join(factoryDir, "backlog.md");
@@ -673,7 +871,7 @@ export async function driveFactoryJob(
     if (existsSync(planPath)) {
       const plan = JSON.parse(readFileSync(planPath, "utf8")) as JobPlan;
       for (const s of plan.slices) {
-        const d = dispatchSlice(s, cfg, ledger);
+        const d = dispatchSlice(s, cfg, ledger, availableArms);
         slices.push({
           id: s.id, title: s.title, tier: d.tier, model: `${d.builder} / rev:${d.reviewer}`,
           lines: 0, gateTries: 0, reviewTries: 0, costUsd: 0, escalations: 0, risks: [], status: "passed",
@@ -685,6 +883,10 @@ export async function driveFactoryJob(
 
   const baseBranch = await gitOk(["rev-parse", "--abbrev-ref", "HEAD"], repo);
   let totalCostUsd = 0;
+  // Initialize Cortex (private session + shared session + persistent memory, backed by git + Cognee/Mem0 when configured)
+  const cortex = opts.cortex !== undefined ? opts.cortex : (cfg.memory?.enabled ? new Cortex(cfg.memory) : null);
+  const projKey = cortex ? await projectKey(repo) : "";
+  const sessionId = jobId;
 
   // 2. Plan step (skip if plan.json and all slice prompt files already exist)
   const hasFullPlan = () => {
@@ -699,28 +901,45 @@ export async function driveFactoryJob(
 
   if (!hasFullPlan()) {
     mkdirSync(join(jobDir, "prompts"), { recursive: true });
-    const plannerArm = selectPlannerArm(cfg, ledger);
-    const planner = resolveHarness(plannerArm, "planner");
+    const plannerCandidates = selectPlannerCandidates(cfg, ledger, availableArms).slice(0, 3);
     const jobRelPrefix = `factory/jobs/${jobId}/`;
-    const beforePlan = await repoStatusMap(repo);
-    ledger.append(jobId, "slice.plan.started", { jobId, planner: plannerArm });
-    const pr = await planner.run({
-      role: "planner",
-      prompt: buildPlannerPrompt(repo, jobId, featureText, noSig),
-      workdir: repo,
-      timeoutMs: cfg.timeoutSec * 1000,
-      policy: scopedWritePolicy(repo, (rel) => rel.startsWith(jobRelPrefix)),
-    });
-    totalCostUsd += pr.costUsd;
-    if (!pr.ok) recordQuotaIfLimited(ledger, jobId, planner, plannerArm, pr.summary);
-    ledger.append(jobId, "slice.plan.done", { jobId, ok: pr.ok, costUsd: pr.costUsd, ms: pr.ms });
+    let pr: HarnessResult = { ok: false, summary: "no planner available", costUsd: 0, destination: "nowhere", ms: 0 };
+    for (let pi = 0; pi < plannerCandidates.length; pi++) {
+      const plannerArm = plannerCandidates[pi]!;
+      const planner = resolveHarness(plannerArm, "planner");
+      const beforePlan = await repoStatusMap(repo);
+      const timeoutMs = cfg.timeoutSec * 1000;
+      ledger.append(jobId, "slice.plan.started", { jobId, planner: plannerArm, timeoutMs });
+      const planMem = await recallMemoryBlock(cortex, ledger, {
+        jobId, role: "planner", project: projKey, sessionId, query: `${jobId} ${featureText}`,
+      });
+      pr = await planner.run({
+        role: "planner",
+        prompt: buildPlannerPrompt(repo, jobId, featureText, noSig, planMem),
+        workdir: repo,
+        timeoutMs,
+        policy: scopedWritePolicy(repo, (rel) => rel.startsWith(jobRelPrefix)),
+      });
+      totalCostUsd += pr.costUsd;
+      if (!pr.ok) recordQuotaIfLimited(ledger, jobId, planner, plannerArm, pr.summary);
+      ledger.append(jobId, "harness.result", {
+        role: "planner", harness: planner.id, model: pr.model ?? planner.model,
+        apiKeyMode: planner.apiKeyMode, arm: plannerArm, family: planner.family, attempt: pi + 1, ok: pr.ok,
+        costUsd: pr.costUsd, tokensIn: pr.tokensIn, tokensOut: pr.tokensOut, tokensCached: pr.tokensCached, ms: pr.ms,
+        summary: redact(pr.summary).slice(0, 600),
+      });
+      ledger.append(jobId, "slice.plan.done", { jobId, ok: pr.ok, costUsd: pr.costUsd, tokensIn: pr.tokensIn, tokensOut: pr.tokensOut, tokensCached: pr.tokensCached, ms: pr.ms });
 
-    const unauthorized = unauthorizedRepoChanges(beforePlan, await repoStatusMap(repo), (rel) => rel.startsWith(jobRelPrefix));
-    if (unauthorized.length) {
-      const decision = `planner modified unauthorized files in repo: ${unauthorized.join(", ")}`;
-      await runBoard(repo, [jobId, "stage=needs-human", `decision=${decision}`]);
-      ledger.append(jobId, "job.needs_human", { jobId, decision: redact(decision) });
-      return { jobId, title, status: "needs-human", decision, slices: [], risks: [], totalCostUsd };
+      const unauthorized = unauthorizedRepoChanges(beforePlan, await repoStatusMap(repo), (rel) => rel.startsWith(jobRelPrefix));
+      if (unauthorized.length) {
+        const decision = `planner modified unauthorized files in repo: ${unauthorized.join(", ")}`;
+        await runBoard(repo, [jobId, "stage=needs-human", `decision=${decision}`]);
+        ledger.append(jobId, "job.needs_human", { jobId, decision: redact(decision) });
+        return { jobId, title, status: "needs-human", decision, slices: [], risks: [], totalCostUsd };
+      }
+      if (pr.ok && (hasFullPlan() || /NEXT:\s*human\b/i.test(pr.summary))) break;
+      if (!pr.ok && pi + 1 < plannerCandidates.length) continue;
+      break;
     }
     if (!pr.ok || /NEXT:\s*human\b/i.test(pr.summary) || !hasFullPlan()) {
       const decision = !pr.ok ? `planner failed: ${redact(pr.summary).slice(0, 160)}` : /NEXT:\s*human/i.test(pr.summary) ? "spec has open questions (NEXT: human)" : "planner did not produce valid plan.json + prompts";
@@ -731,6 +950,14 @@ export async function driveFactoryJob(
   }
 
   const plan = JSON.parse(readFileSync(planPath, "utf8")) as JobPlan;
+  await rememberSafe(cortex, ledger, jobId, {
+    scope: "shared-session",
+    sessionId,
+    trust: "evidence",
+    provenance: { run: jobId, by: "planner", evidence: [`factory/jobs/${jobId}/plan.json`] },
+    tags: ["plan", jobId],
+    text: `Job ${jobId} (${title}) slices: ${plan.slices.map((s) => `${s.id} (${s.title}, max ${s.max_lines ?? 400} lines)`).join("; ")}`,
+  });
 
   // 3. Worktree setup: factory/worktrees/<job-id> on branch factory/<job-id>
   const worktree = join(factoryDir, "worktrees", jobId);
@@ -773,10 +1000,11 @@ export async function driveFactoryJob(
       await runBoard(repo, [jobId, `slice=${slice.id}`, `base=${base}`, "stage=build"]);
     }
 
-    const disp = dispatchSlice(slice, cfg, ledger);
+    const disp = dispatchSlice(slice, cfg, ledger, availableArms);
     ledger.append(jobId, "slice.dispatched", {
       jobId, slice: slice.id, tier: disp.tier, builder: disp.builder, reviewer: disp.reviewer,
       escalationChain: disp.escalationChain.map((e) => e.builder), reasons: disp.reasons,
+      timeoutMs: cfg.timeoutSec * 1000,
     });
 
     const sliceDir = join(jobDir, "slices", slice.id);
@@ -796,6 +1024,8 @@ export async function driveFactoryJob(
     );
 
     let tierIdx = 0;
+    let candidateIdx = 0;
+    let providerFailovers = 0;
     let gateTries = 0;
     let reviewTries = 0;
     let sliceCostUsd = 0;
@@ -806,15 +1036,56 @@ export async function driveFactoryJob(
     let lastReview: ReviewOutcome | null = null;
     let rework: { kind: "gate" | "review"; path: string; content: string } | undefined;
 
-    const currentStep = () => disp.escalationChain[Math.min(tierIdx, disp.escalationChain.length - 1)]!;
-    const escalateUp = (reason: string) => {
+    const currentStep = () => {
+      const baseStep = disp.escalationChain[Math.min(tierIdx, disp.escalationChain.length - 1)]!;
+      const bList = baseStep.builderCandidates?.length ? baseStep.builderCandidates : [baseStep.builder];
+      const builder = bList[Math.min(candidateIdx, bList.length - 1)]!;
+      const bParsed = parseArm(builder);
+      const bFam = familyOf(bParsed.harness, bParsed.model);
+      const rList = (baseStep.reviewerCandidates ?? [baseStep.reviewer]).filter((r) => {
+        const rp = parseArm(r);
+        return familyOf(rp.harness, rp.model) !== bFam;
+      });
+      const reviewerCandidates = rList.length ? rList : [baseStep.reviewer];
+      return { tier: baseStep.tier, builder, reviewer: reviewerCandidates[0]!, builderCandidates: bList, reviewerCandidates };
+    };
+    const escalateUp = (reason: string, preferSameTierFailover = false) => {
+      const baseStep = disp.escalationChain[Math.min(tierIdx, disp.escalationChain.length - 1)]!;
+      const bList = baseStep.builderCandidates?.length ? baseStep.builderCandidates : [baseStep.builder];
+      if (preferSameTierFailover && candidateIdx + 1 < Math.min(4, bList.length)) {
+        candidateIdx++;
+        escalations++;
+        providerFailovers++;
+        ledger.append(jobId, "slice.escalated", {
+          jobId, slice: slice.id, fromTier: baseStep.tier, toTier: baseStep.tier,
+          builder: bList[candidateIdx]!, reason: redact(reason),
+        });
+        return true;
+      }
+      const prevBuilder = currentStep().builder;
       if (tierIdx + 1 < disp.escalationChain.length) {
         const from = disp.escalationChain[tierIdx]!;
         tierIdx++;
-        escalations++;
         const to = disp.escalationChain[tierIdx]!;
-        ledger.append(jobId, "slice.escalated", { jobId, slice: slice.id, fromTier: from.tier, toTier: to.tier, builder: to.builder, reason: redact(reason) });
+        const toList = to.builderCandidates?.length ? to.builderCandidates : [to.builder];
+        // Avoid re-running the exact same builder arm when T1 and T2 share candidate #0
+        const nextIdx = toList.findIndex((b) => b !== prevBuilder);
+        candidateIdx = nextIdx >= 0 ? nextIdx : 0;
+        escalations++;
+        ledger.append(jobId, "slice.escalated", { jobId, slice: slice.id, fromTier: from.tier, toTier: to.tier, builder: toList[candidateIdx]!, reason: redact(reason) });
+        return true;
       }
+      if (candidateIdx + 1 < Math.min(4, bList.length)) {
+        candidateIdx++;
+        escalations++;
+        providerFailovers++;
+        ledger.append(jobId, "slice.escalated", {
+          jobId, slice: slice.id, fromTier: baseStep.tier, toTier: baseStep.tier,
+          builder: bList[candidateIdx]!, reason: redact(reason),
+        });
+        return true;
+      }
+      return false;
     };
 
     // Review loop: max 2 review rounds (each round allows up to 2 gate tries, matching SKILL.md)
@@ -841,7 +1112,11 @@ export async function driveFactoryJob(
           if (!skipInitialBuild) {
             const step = currentStep();
             const builder = resolveHarness(step.builder, "builder");
-            const prompt = buildSliceBuilderPrompt(repo, jobId, slice.id, noSig, builder.id, rework);
+            const buildMem = await recallMemoryBlock(cortex, ledger, {
+              jobId, role: "builder", project: projKey, sessionId,
+              query: `${jobId} ${slice.id} ${slice.title} ${(slice.allow ?? []).slice(0, 6).join(" ")} ${rework?.content?.slice(0, 200) ?? ""}`,
+            });
+            const prompt = buildSliceBuilderPrompt(repo, jobId, slice.id, noSig, builder.id, rework, buildMem);
             const beforeBuildRepo = await repoStatusMap(repo);
             const br: HarnessResult = await withCargoTargetEnv(repo, () => builder.run({
               role: "builder",
@@ -853,9 +1128,9 @@ export async function driveFactoryJob(
             totalCostUsd += br.costUsd;
             if (!br.ok) recordQuotaIfLimited(ledger, jobId, builder, step.builder, br.summary);
             ledger.append(jobId, "harness.result", {
-              role: "builder", slice: slice.id, harness: builder.id, model: builder.model ?? br.model,
+              role: "builder", slice: slice.id, harness: builder.id, model: br.model ?? builder.model,
               apiKeyMode: builder.apiKeyMode, arm: step.builder, family: builder.family, attempt: gateTries + 1, ok: br.ok,
-              costUsd: br.costUsd, tokensIn: br.tokensIn, tokensOut: br.tokensOut, ms: br.ms, summary: redact(br.summary).slice(0, 600),
+              costUsd: br.costUsd, tokensIn: br.tokensIn, tokensOut: br.tokensOut, tokensCached: br.tokensCached, ms: br.ms, summary: redact(br.summary).slice(0, 600),
             });
 
             // Check builder did not modify unauthorized files in main repo checkout
@@ -867,9 +1142,10 @@ export async function driveFactoryJob(
 
             if (!br.ok) {
               const summaryClean = redact(br.summary).slice(0, 200);
-              if (gTry < 2) {
-                rework = { kind: "gate", path: "builder-error", content: summaryClean };
-                escalateUp(`builder failed: ${summaryClean}`);
+              const moved = escalateUp(`builder failed: ${summaryClean}`, true);
+              if (gTry < 2 || (moved && providerFailovers <= 3)) {
+                if (moved && providerFailovers <= 3) gTry--;
+                else rework = { kind: "gate", path: "builder-error", content: summaryClean };
                 continue;
               }
               stopDecision = `builder failed on slice ${slice.id}: ${summaryClean}`;
@@ -931,6 +1207,32 @@ export async function driveFactoryJob(
             break;
           }
           if (!firstGateFailure && lastGate.failures[0]) firstGateFailure = lastGate.failures[0];
+          const failLine = lastGate.failures.join("; ").slice(0, 280);
+          await rememberSafe(cortex, ledger, jobId, {
+            scope: "session",
+            role: "builder",
+            sessionId,
+            trust: "evidence",
+            provenance: { run: jobId, by: "gate", evidence: [`${slice.id}:gate#${gateTries}`] },
+            tags: ["gate-fail", slice.id],
+            text: `Slice ${slice.id} gate #${gateTries} failed (${lastGate.lines} lines): ${failLine}`,
+          });
+          await rememberSafe(cortex, ledger, jobId, {
+            scope: "shared-session",
+            sessionId,
+            trust: "evidence",
+            provenance: { run: jobId, by: "gate", evidence: [`${slice.id}:gate#${gateTries}`] },
+            tags: ["gate-fail", slice.id],
+            text: `Slice ${slice.id} gate failure (${lastGate.lines} lines): ${failLine}`,
+          });
+          const noDiffFail = lastGate.lines === 0 && lastGate.failures.some((f) => /no changes since base/i.test(f));
+          if (noDiffFail && providerFailovers < 3) {
+            const moved = escalateUp(`verify.py failed: ${lastGate.failures.join("; ").slice(0, 160)}`, true);
+            if (moved) {
+              gTry--;
+              continue;
+            }
+          }
           rework = { kind: "gate", path: `factory/jobs/${jobId}/slices/${slice.id}/gate.md`, content: lastGate.raw };
           if (gTry < 2) escalateUp(`verify.py failed: ${lastGate.failures.join("; ").slice(0, 160)}`);
         }
@@ -944,29 +1246,55 @@ export async function driveFactoryJob(
         await runBoard(repo, [jobId, "gate=PASS", "stage=review"]);
       }
 
-      // Cross-family reviewer step: remove stale review.md first and enforce repo write confinement
-      if (existsSync(reviewPath)) rmSync(reviewPath, { force: true });
+      // Each reviewer starts without a report from an earlier attempt.
       reviewTries++;
       const step = currentStep();
-      const reviewer = resolveHarness(step.reviewer, "reviewer");
       const diffText = (await git(["diff", `${base}..HEAD`], worktree)).stdout;
-      const beforeRevRepo = await repoStatusMap(repo);
-      const rr = await reviewer.run({
-        role: "reviewer",
-        prompt: buildSliceReviewerPrompt(repo, jobId, slice.id, base, diffText),
-        workdir: repo,
-        timeoutMs: cfg.timeoutSec * 1000,
-        policy: scopedWritePolicy(repo, (rel) => rel === reviewRelPath),
-      });
-      sliceCostUsd += rr.costUsd;
-      totalCostUsd += rr.costUsd;
-      if (!rr.ok) recordQuotaIfLimited(ledger, jobId, reviewer, step.reviewer, rr.summary);
+      const revCandidates = step.reviewerCandidates?.length ? step.reviewerCandidates : [step.reviewer];
+      let usedReviewerArm = revCandidates[0]!;
+      let rr: HarnessResult = { ok: false, summary: "no reviewer available", costUsd: 0, destination: "nowhere", ms: 0 };
+      let unauthorizedRev = false;
+      for (let ri = 0; ri < Math.min(3, revCandidates.length); ri++) {
+        usedReviewerArm = revCandidates[ri]!;
+        if (existsSync(reviewPath)) rmSync(reviewPath, { force: true });
+        const reviewer = resolveHarness(usedReviewerArm, "reviewer");
+        const beforeRevRepo = await repoStatusMap(repo);
+        const revMem = await recallMemoryBlock(cortex, ledger, {
+          jobId, role: "reviewer", project: projKey, sessionId,
+          query: `${jobId} ${slice.id} ${slice.title} ${(slice.allow ?? []).slice(0, 6).join(" ")}`,
+        });
+        rr = await reviewer.run({
+          role: "reviewer",
+          prompt: buildSliceReviewerPrompt(repo, jobId, slice.id, base, diffText, revMem),
+          workdir: repo,
+          timeoutMs: cfg.timeoutSec * 1000,
+          policy: scopedWritePolicy(repo, (rel) => rel === reviewRelPath),
+        });
+        sliceCostUsd += rr.costUsd;
+        totalCostUsd += rr.costUsd;
+        if (!rr.ok) recordQuotaIfLimited(ledger, jobId, reviewer, usedReviewerArm, rr.summary);
+        ledger.append(jobId, "harness.result", {
+          role: "reviewer", slice: slice.id, harness: reviewer.id, model: rr.model ?? reviewer.model,
+          apiKeyMode: reviewer.apiKeyMode, arm: usedReviewerArm, family: reviewer.family, attempt: reviewTries, ok: rr.ok,
+          costUsd: rr.costUsd, tokensIn: rr.tokensIn, tokensOut: rr.tokensOut, tokensCached: rr.tokensCached, ms: rr.ms,
+          summary: redact(rr.summary).slice(0, 600),
+        });
 
-      const badRevRepo = unauthorizedRepoChanges(beforeRevRepo, await repoStatusMap(repo), (rel) => rel === reviewRelPath);
-      if (badRevRepo.length) {
-        stopDecision = `reviewer modified unauthorized files in repo: ${badRevRepo.join(", ")}`;
-        break;
+        const badRevRepo = unauthorizedRepoChanges(beforeRevRepo, await repoStatusMap(repo), (rel) => rel === reviewRelPath);
+        if (badRevRepo.length) {
+          stopDecision = `reviewer modified unauthorized files in repo: ${badRevRepo.join(", ")}`;
+          unauthorizedRev = true;
+          break;
+        }
+        if (rr.ok) break;
+        if (ri + 1 < Math.min(3, revCandidates.length)) {
+          ledger.append(jobId, "slice.escalated", {
+            jobId, slice: slice.id, fromTier: step.tier, toTier: step.tier,
+            builder: revCandidates[ri + 1]!, reason: `reviewer ${usedReviewerArm} failed: ${redact(rr.summary).slice(0, 120)}`,
+          });
+        }
       }
+      if (unauthorizedRev) break;
       if (!rr.ok) {
         stopDecision = `reviewer failed on slice ${slice.id}: ${redact(rr.summary).slice(0, 200)}`;
         break;
@@ -976,16 +1304,43 @@ export async function driveFactoryJob(
       if (!existsSync(reviewPath) && revText.trim()) writeFileSync(reviewPath, revText);
       lastReview = parseReviewReport(revText);
       ledger.append(jobId, "slice.review", {
-        jobId, slice: slice.id, round: reviewTries, reviewer: step.reviewer,
-        verdict: lastReview.verdict, next: lastReview.next, risks: lastReview.risks.map(redact), costUsd: rr.costUsd, ms: rr.ms,
+        jobId, slice: slice.id, round: reviewTries, reviewer: usedReviewerArm,
+        verdict: lastReview.verdict, next: lastReview.next, risks: lastReview.risks.map(redact),
+        costUsd: rr.costUsd, tokensIn: rr.tokensIn, tokensOut: rr.tokensOut, tokensCached: rr.tokensCached, ms: rr.ms,
       });
 
       if (lastReview.verdict === "PASS") {
+        await rememberSafe(cortex, ledger, jobId, {
+          scope: "shared-session",
+          sessionId,
+          trust: "evidence",
+          provenance: { run: jobId, by: "reviewer", evidence: [reviewRelPath] },
+          tags: ["slice-pass", slice.id],
+          text: `Slice ${slice.id} (${slice.title}) passed review (${lastLines} lines)${lastReview.risks.length ? `; noted risks: ${lastReview.risks.join("; ").slice(0, 200)}` : ""}.`,
+        });
         slicePassed = true;
         break;
       }
 
       if (lastReview.verdict === "CHANGES" && lastReview.next === "builder" && round < 2) {
+        const revSnippet = redact(lastReview.raw).replace(/\s+/g, " ").slice(0, 320);
+        await rememberSafe(cortex, ledger, jobId, {
+          scope: "shared-session",
+          sessionId,
+          trust: "evidence",
+          provenance: { run: jobId, by: "reviewer", evidence: [reviewRelPath] },
+          tags: ["review-changes", slice.id],
+          text: `Slice ${slice.id} reviewer requested changes: ${revSnippet}`,
+        });
+        await rememberSafe(cortex, ledger, jobId, {
+          scope: "session",
+          role: "reviewer",
+          sessionId,
+          trust: "evidence",
+          provenance: { run: jobId, by: "reviewer", evidence: [reviewRelPath] },
+          tags: ["review-changes", slice.id],
+          text: `Requested changes on ${slice.id} round ${round}: ${revSnippet}`,
+        });
         rework = { kind: "review", path: reviewRelPath, content: lastReview.raw };
         escalateUp(`reviewer requested changes on slice ${slice.id}`);
         await runBoard(repo, [jobId, "gate=pending", "stage=build"]);
@@ -1013,7 +1368,29 @@ export async function driveFactoryJob(
     await runBoard(repo, [jobId, "review=PASS", `done=${modelTag},${gateTries},${reviewTries},${lastLines}`]);
     if (gateTries > 1 || reviewTries > 1) {
       const lessonToRecord = lastReview?.lesson ?? (firstGateFailure ? `[builder] Prevent gate failure: ${firstGateFailure}` : undefined);
-      if (lessonToRecord) recordLesson(join(factoryDir, "lessons.md"), lessonToRecord, `job ${jobId} slice ${slice.id}`);
+      if (lessonToRecord) {
+        recordLesson(join(factoryDir, "lessons.md"), lessonToRecord, `job ${jobId} slice ${slice.id}`);
+        // Persist verified lesson into long-term project + role Cortex memory (and Cognee)
+        await rememberSafe(cortex, ledger, jobId, {
+          scope: "project",
+          project: projKey,
+          trust: "evidence",
+          provenance: { run: jobId, by: "slice-driver", evidence: [`${jobId}/${slice.id}`] },
+          tags: ["lesson", slice.id],
+          text: lessonToRecord,
+        });
+        const tagMatch = /^\[(builder|reviewer|planner)\]\s*(.+)$/i.exec(lessonToRecord);
+        if (tagMatch) {
+          await rememberSafe(cortex, ledger, jobId, {
+            scope: "agent",
+            role: tagMatch[1]!.toLowerCase(),
+            trust: "evidence",
+            provenance: { run: jobId, by: "slice-driver", evidence: [`${jobId}/${slice.id}`] },
+            tags: ["lesson", slice.id],
+            text: tagMatch[2]!.trim(),
+          });
+        }
+      }
     }
     allRisks.push(...(lastReview?.risks ?? []).map((r) => `${slice.id}: ${r}`));
     summaries.push({
@@ -1078,6 +1455,16 @@ export async function driveFactoryJob(
       return { jobId, title, status: "needs-human", decision, slices: summaries, risks: allRisks, totalCostUsd };
     }
   }
+
+  // Promote merged job summary into persistent project memory (indexed into Cognee when configured)
+  await rememberSafe(cortex, ledger, jobId, {
+    scope: "project",
+    project: projKey,
+    trust: "evidence",
+    provenance: { run: jobId, by: "slice-driver", evidence: [mergeCommit.slice(0, 12)] },
+    tags: ["merged", jobId],
+    text: `Job ${jobId} (${title}) merged at ${mergeCommit.slice(0, 10)} across ${summaries.length} slice(s): ${summaries.map((s) => `${s.id} (${s.model})`).join(", ")}.`,
+  });
 
   // Clean up worktree + branch (verify exit codes), update board.json + backlog.md, record unsigned metadata commit
   const wtRm = await git(["worktree", "remove", worktree], repo);

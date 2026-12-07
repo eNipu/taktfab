@@ -89,6 +89,19 @@ flowchart LR
 
 ---
 
+### Cockpit UI Modernization Backlog (Inspired by `iii.dev` Multi-Component Console — Incremental)
+*Goal: Evolve Taktfab's zero-dependency cockpit ([src/server.ts](file:///Users/lamda/Documents/GitHub/0Factory/src/server.ts)) from a vertical status page into a modular, multi-component operator workspace while keeping zero runtime dependencies. See [docs/inspiration-iii.md](file:///Users/lamda/Documents/GitHub/0Factory/docs/inspiration-iii.md).*
+
+| ID | Task | Files | Done When | Est. |
+|---|---|---|---|---|
+| **UI-1** | **Tabbed Workspace Shell & Capability-Gated Nav**: Split the cockpit into modular views (`Pipeline`, `Platforms & Costs`, `Plant`, `Traces & Ledger`, `Gates`, plus auto-hidden `Ops`/`Growth`/`Memory` tabs when unconfigured) with `#0b0b0b` dark-first styling and URL-hash tab persistence. | [src/server.ts](file:///Users/lamda/Documents/GitHub/0Factory/src/server.ts) | Switching views requires zero page reload, unconfigured modules stay collapsed/hidden, and `node --check` passes on rendered JS. | 0.5d |
+| **UI-2** | **Split-Pane Slice & Event Inspector Drawer**: Clicking any slice card (`Plan` / `Build` / `Gate` / `Review`) or ledger row opens a side drawer showing full `gate.md` failures, `review.md` risks/verdict, escalation timeline, and per-call token/cost breakdown. | [src/server.ts](file:///Users/lamda/Documents/GitHub/0Factory/src/server.ts), [src/pricing.ts](file:///Users/lamda/Documents/GitHub/0Factory/src/pricing.ts) | Clicking any slice or event displays complete stage diagnostics and cost/token breakdown without losing pipeline context. | 0.5d |
+| **UI-3** | **Live Plant / Harness Health Panel**: Expose `/api/plant` combining `doctor` harness/OpenCode catalog checks, per-platform billing (`API`/`SUB`/`FREE`), `p50`/`p95` latency per provider, and active quota countdowns. | [src/server.ts](file:///Users/lamda/Documents/GitHub/0Factory/src/server.ts), [src/pricing.ts](file:///Users/lamda/Documents/GitHub/0Factory/src/pricing.ts), [src/slice-driver.ts](file:///Users/lamda/Documents/GitHub/0Factory/src/slice-driver.ts) | Plant tab shows live connected status, model catalog counts, latency percentiles, and quota health for every configured provider. | 0.5d |
+| **UI-4** | **⌘K Command Palette & Motion/Theme Controls**: Add keyboard command bar (`⌘K` / `Ctrl+K`) to jump to jobs/slices, trigger Andon, approve/reject gates, filter ledger events, and toggle `Motion off` + dark/light mode. | [src/server.ts](file:///Users/lamda/Documents/GitHub/0Factory/src/server.ts) | All primary cockpit actions are reachable from keyboard without mouse navigation; motion toggle persists in `localStorage`. | 0.5d |
+| **UI-5** | **Stage Waterfall Timeline**: Render each job's `Plan → Build → Gate → Review → Merge` spans as a proportional horizontal timeline waterfall highlighting retries, escalations, timeout budget usage, and per-span USD cost. | [src/server.ts](file:///Users/lamda/Documents/GitHub/0Factory/src/server.ts) | Every slice job renders a proportional timeline bar showing exact wall-clock and dollar bottlenecks per stage. | 0.5d |
+
+---
+
 ## 3. Explicitly Deferred / Cut (Do Not Build Yet)
 
 - **Expanding `src/tokenrouter.ts` into a LiteLLM clone** (SSE streaming, Anthropic `/v1/messages`, virtual-key billing): coding CLIs bypass it; use LiteLLM/Bifrost as an optional sidecar if needed.

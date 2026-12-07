@@ -13,15 +13,19 @@ import type { Memory } from "./memory";
 export interface MemoryIndex {
   name: string;
   upsert(m: Memory): Promise<void>;
-  remove(id: string, m: Pick<Memory, "scope" | "role" | "project">): Promise<void>;
-  /** Relevance per memory id, for the namespaces this role on this project may see. */
-  search(query: string, q: { role?: string; project?: string }, k?: number): Promise<Map<string, number>>;
+  remove(id: string, m: Pick<Memory, "scope" | "role" | "project" | "sessionId">): Promise<void>;
+  /** Relevance per memory id, for the namespaces this role on this project/session may see. */
+  search(query: string, q: { role?: string; project?: string; sessionId?: string }, k?: number): Promise<Map<string, number>>;
   /** Delete everything Taktfab put in the index, and write these memories back. */
   rebuild(all: Memory[]): Promise<number>;
 }
 
-export const namespace = (m: Pick<Memory, "scope" | "role" | "project">) =>
-  m.scope === "agent" ? `taktfab:agent:${m.role}` : m.scope === "project" ? `taktfab:project:${m.project}` : "taktfab:org";
+export const namespace = (m: Pick<Memory, "scope" | "role" | "project" | "sessionId">) =>
+  m.scope === "session" ? `taktfab:session:${m.sessionId}:${m.role ?? "any"}`
+  : m.scope === "shared-session" ? `taktfab:shared-session:${m.sessionId}`
+  : m.scope === "agent" ? `taktfab:agent:${m.role}`
+  : m.scope === "project" ? `taktfab:project:${m.project}`
+  : "taktfab:org";
 
 export class Mem0Index implements MemoryIndex {
   name = "mem0";
@@ -51,14 +55,19 @@ export class Mem0Index implements MemoryIndex {
     });
   }
 
-  async remove(id: string, m: Pick<Memory, "scope" | "role" | "project">) {
+  async remove(id: string, m: Pick<Memory, "scope" | "role" | "project" | "sessionId">) {
     for (const x of await this.listIn(namespace(m))) {
       if (x?.metadata?.taktfab_id === id) await this.call("DELETE", `/memories/${encodeURIComponent(x.id)}`);
     }
   }
 
-  async search(query: string, q: { role?: string; project?: string }, k = 20) {
-    const spaces = ["taktfab:org", ...(q.project ? [`taktfab:project:${q.project}`] : []), ...(q.role ? [`taktfab:agent:${q.role}`] : [])];
+  async search(query: string, q: { role?: string; project?: string; sessionId?: string }, k = 20) {
+    const spaces = [
+      "taktfab:org",
+      ...(q.project ? [`taktfab:project:${q.project}`] : []),
+      ...(q.role ? [`taktfab:agent:${q.role}`] : []),
+      ...(q.sessionId ? [`taktfab:shared-session:${q.sessionId}`, `taktfab:session:${q.sessionId}:${q.role ?? "any"}`] : []),
+    ];
     const out = new Map<string, number>();
     for (const ns of spaces) {
       const j = await this.call("POST", "/search", { query, user_id: ns, limit: k });

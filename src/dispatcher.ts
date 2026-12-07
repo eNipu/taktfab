@@ -16,6 +16,10 @@ export interface TierSpec {
   verifier: string;
   /** Cross-family fallback tester if tester and builder share a family. */
   fallbackTester?: string;
+  /** Ranked multi-vendor builder candidates for this tier (tried in order when available and within quota). */
+  candidates?: string[];
+  /** Ranked cross-family reviewer/tester candidates for this tier. */
+  reviewerCandidates?: string[];
 }
 
 export interface DispatchTiers {
@@ -93,7 +97,15 @@ export interface DispatchDecision {
   builder: string;
   verifier: string;
   /** Ordered builder escalation chain starting at the chosen tier up to Tier 2. */
-  escalationChain: Array<{ tier: ComplexityTier; label: TierLabel; builder: string; tester: string; verifier: string }>;
+  escalationChain: Array<{
+    tier: ComplexityTier;
+    label: TierLabel;
+    builder: string;
+    tester: string;
+    verifier: string;
+    builderCandidates: string[];
+    reviewerCandidates: string[];
+  }>;
   /** Max recommended files the planner/builder should touch before forcing a split. */
   maxTargetFiles: number;
 }
@@ -107,7 +119,7 @@ const SENSITIVE_PATH_RE = /(^|\/)(auth|security|crypto|saml|oidc|scim|payments?|
 const TIER_LABEL: Record<ComplexityTier, TierLabel> = { 0: "easy", 1: "standard", 2: "complex" };
 const MAX_FILES_BY_TIER: Record<ComplexityTier, number> = { 0: 2, 1: 5, 2: 12 };
 
-const SUB_HARNESSES = new Set(["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli"]);
+const SUB_HARNESSES = new Set(["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli", "agy-acp"]);
 
 /** Convert a vendor CLI arm to `api:` prefix when commercial mode is active. */
 function adaptCommercial(arm: string | undefined, commercial: boolean): string | undefined {
@@ -271,8 +283,27 @@ export function dispatchTask(input: DispatchInput): DispatchDecision {
   const escalationChain: DispatchDecision["escalationChain"] = [];
   for (let t = assessment.tier; t <= 2; t++) {
     const ct = t as ComplexityTier;
-    const arms = resolveTierArms(tiers[ct], commercial);
-    escalationChain.push({ tier: ct, label: TIER_LABEL[ct], builder: arms.builder, tester: arms.tester, verifier: arms.verifier });
+    const spec = tiers[ct];
+    const arms = resolveTierArms(spec, commercial);
+    const builderCandidates = [...new Set([
+      arms.builder,
+      ...(spec.candidates ?? []).map((a) => adaptCommercial(a, commercial)!),
+    ].filter(Boolean))];
+    const reviewerCandidates = [...new Set([
+      arms.verifier,
+      arms.tester,
+      ...(spec.reviewerCandidates ?? []).map((a) => adaptCommercial(a, commercial)!),
+      ...(spec.fallbackTester ? [adaptCommercial(spec.fallbackTester, commercial)!] : []),
+    ].filter(Boolean))];
+    escalationChain.push({
+      tier: ct,
+      label: TIER_LABEL[ct],
+      builder: arms.builder,
+      tester: arms.tester,
+      verifier: arms.verifier,
+      builderCandidates,
+      reviewerCandidates,
+    });
   }
 
   return {

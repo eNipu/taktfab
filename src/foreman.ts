@@ -1003,10 +1003,10 @@ export class Foreman {
     this.ledger.append(run, "harness.result", {
       ...(r.touched?.length ? { touched: r.touched.slice(0, 200) } : {}),
       ...(r.permissions ? { permissions: r.permissions } : {}),
-      role, harness: h.id, model: h.model ?? r.model, arm: armKey(h.id, h.rawModel ?? h.model), family: !h.model && r.model ? familyOf(h.id, r.model) : h.family,
+      role, harness: h.id, model: r.model ?? h.model, arm: armKey(h.id, h.rawModel ?? h.model), family: !h.model && r.model ? familyOf(h.id, r.model) : h.family,
       ...(h.apiKeyMode ? { apiKeyMode: true } : {}),
       attempt, ok: r.ok, summary: r.summary,
-      costUsd: r.costUsd, tokensIn: r.tokensIn, tokensOut: r.tokensOut, ms: r.ms,
+      costUsd: r.costUsd, tokensIn: r.tokensIn, tokensOut: r.tokensOut, tokensCached: r.tokensCached, ms: r.ms,
     });
     this.ledger.append(run, "lineage", {
       role, harness: h.id, destination: r.destination, bytesOut: promptChars,

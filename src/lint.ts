@@ -14,7 +14,7 @@ export interface Finding {
   message: string;
 }
 
-const SUBSCRIPTION_HARNESSES = new Set(["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli"]);
+const SUBSCRIPTION_HARNESSES = new Set(["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli", "agy-acp"]);
 const WEB_TOOLS = ["web-fetch", "web.search", "web.fetch"];
 
 export function lintConfig(cfg: Config, extraPacks: string[] = []): Finding[] {

@@ -39,6 +39,26 @@ describe("usage-limit messages", () => {
   });
 });
 
+test("provider snapshots block only the exhausted model pool until its reported reset", () => {
+  const clock = new Date();
+  const ledger = new Ledger(":memory:");
+  try {
+    const resetsAt = new Date(clock.getTime() + H).toISOString();
+    ledger.append("quota", "quota.provider_usage", { windows: [
+      { pool: "antigravity", window: "Weekly", remaining: 0, resetsAt },
+      { pool: "antigravity-claude-gpt", window: "Weekly", remaining: 0.9, resetsAt },
+    ] });
+    const usage = quotaStatus(ledger, {}, clock);
+    expect(usage.find((q) => q.pool === "antigravity")).toMatchObject({ limitedUntil: resetsAt, limitSource: "live account" });
+    expect(usage.find((q) => q.pool === "antigravity-claude-gpt")?.limitedUntil).toBeUndefined();
+    expect(quotaStatus(ledger, {}, new Date(resetsAt)).every((q) => !q.limitedUntil)).toBe(true);
+    expect(poolOf("agy-acp", "claude-sonnet-5-5-medium").pool).toBe("antigravity-claude-gpt");
+    expect(poolOf("droid", "deepseek-v4-pro").pool).toBe("droid-core");
+  } finally {
+    ledger.close();
+  }
+});
+
 describe("windows and learned limits", () => {
   const use = (l: Ledger, harness: string, tokens: number) =>
     l.append("r-x", "harness.result", { role: "builder", harness, ok: true, tokensIn: tokens, tokensOut: 0, ms: 0, costUsd: 0 });

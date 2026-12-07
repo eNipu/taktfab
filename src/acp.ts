@@ -1,3 +1,4 @@
+import { isLimited } from "./quota";
 // ACP harnesses (Agent Client Protocol): JSON-RPC 2.0, one message per line,
 // over the agent's stdin and stdout. Taktfab is the client, so it answers the
 // agent's own requests, and that is where the bay's walls go:
@@ -12,10 +13,11 @@
 //   gemini-cli    `gemini --acp`, own Google login
 //   codex-acp     `codex-acp` (the ACP bridge to Codex), own ChatGPT login
 //   claude-acp    `claude-agent-acp` (the ACP bridge to Claude Code), own Claude login
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, relative, resolve, sep } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
 import type { Harness, HarnessResult, HarnessTask } from "./harness";
-import { codexIsolation, failureSummary } from "./harness";
+import { codexIsolation, failureSummary, familyOf, splitModelEffort } from "./harness";
 import { sh, tail } from "./proc";
 
 type Json = any;
@@ -41,6 +43,36 @@ export const ACP_AGENTS: Record<string, AcpAgent> = {
     id: "gemini-cli", family: "google", cmd: ["gemini", "--acp", "--allowed-mcp-server-names", "taktfab"], modelArgs: (m) => ["--model", m],
     loginCmd: "gemini", destination: "Google (via Gemini CLI, own login)",
   },
+  "agy-acp": {
+    // Antigravity ACP server: model and thought_level are chosen through the session's config options / set_model.
+    id: "agy-acp", family: "google", cmd: ["agy", "acp", "--include-default-customizations=false"],
+    loginCmd: "agy acp --login", destination: "Google (via Antigravity ACP, own login)",
+  },
+  "vibe-api-acp": {
+    id: "vibe-api-acp", family: "mistral", cmd: ["vibe-acp"],
+    loginCmd: "export TF_MISTRAL_API_KEY", destination: "Mistral API (dedicated key via Vibe ACP)",
+  },
+  "vibe-acp": {
+    // Mistral Vibe ACP server: model and thinking level are chosen through the session's config options.
+    id: "vibe-acp", family: "mistral", cmd: ["vibe-acp"],
+    loginCmd: "vibe --setup", destination: "Mistral (via Vibe ACP, own API/account)",
+  },
+  "hermes-acp": {
+    id: "hermes-acp", family: "unknown", cmd: ["hermes-acp"],
+    loginCmd: "hermes setup", destination: "Configured model provider (via Hermes ACP)",
+  },
+  "junie-acp": {
+    id: "junie-acp", family: "unknown", cmd: ["junie", "--acp=true"],
+    loginCmd: "junie", destination: "JetBrains (via Junie ACP)",
+  },
+  "qoder-acp": {
+    id: "qoder-acp", family: "unknown", cmd: ["qodercli", "--acp"],
+    loginCmd: "qodercli login", destination: "Qoder (via Qoder CLI ACP)",
+  },
+  "commandcode-acp": {
+    id: "commandcode-acp", family: "unknown", cmd: ["commandcode", "acp"],
+    loginCmd: "commandcode", destination: "Command Code (via ACP)",
+  },
   "claude-acp": {
     // No model flag: the model is chosen through the session's config option.
     // No settings sources: your own ~/.claude settings, hooks, plugins, skills
@@ -50,13 +82,21 @@ export const ACP_AGENTS: Record<string, AcpAgent> = {
     loginCmd: "claude /login", destination: "Anthropic (via Claude Code over ACP, own login)",
   },
   "codex-acp": {
-    id: "codex-acp", family: "openai", cmd: ["codex-acp"], modelArgs: (m) => ["-c", `model=${JSON.stringify(m)}`], isolate: codexIsolation,
+    id: "codex-acp", family: "openai", cmd: ["codex-acp"],
+    modelArgs: (m) => {
+      const { model, effort } = splitModelEffort(m);
+      return [
+        ...(model ? ["-c", `model=${JSON.stringify(model)}`] : []),
+        ...(effort ? ["-c", `model_reasoning_effort=${JSON.stringify(effort)}`] : []),
+      ];
+    },
+    isolate: codexIsolation,
     loginCmd: "codex login", destination: "OpenAI (via Codex over ACP, own login)",
   },
 };
 
 /** Modes that let the agent edit the workspace and ask for everything else, best first. */
-const EDIT_MODES = ["auto", "autoEdit", "auto_edit", "acceptEdits", "default"];
+const EDIT_MODES = ["accept-edits", "auto", "autoEdit", "auto_edit", "acceptEdits", "default"];
 /** Tool kinds a bay agent may be granted without a human. */
 const SAFE_KINDS = new Set(["read", "edit", "delete", "move", "search", "think"]);
 
@@ -135,10 +175,11 @@ export class AcpHarness implements Harness {
   family: string;
   constructor(private agent: AcpAgent, public model?: string, private cmdOverride?: string[]) {
     this.id = agent.id;
-    this.family = agent.family;
+    this.family = familyOf(agent.id, model);
   }
 
   async available() {
+    if (this.id === "vibe-api-acp" && !process.env.TF_MISTRAL_API_KEY?.trim()) return false;
     const bin = (this.cmdOverride ?? this.agent.cmd)[0]!;
     return (await sh(["sh", "-c", `command -v '${bin.replace(/'/g, "")}'`])).code === 0;
   }
@@ -156,10 +197,33 @@ export class AcpHarness implements Harness {
     const raw = [...(this.cmdOverride ?? this.agent.cmd), ...iso, ...(this.model && this.agent.modelArgs ? this.agent.modelArgs(this.model) : [])];
     const cmd = t.wrap ? t.wrap(raw) : raw;
 
+    const env: Record<string, string | undefined> = { ...process.env, PWD: resolve(t.workdir) };
+    // Only the API worker receives the API key. Other ACP workers keep their existing login.
+    if (this.id !== "vibe-api-acp") delete env.TF_MISTRAL_API_KEY;
+    let apiHome: string | undefined;
     let proc: ReturnType<typeof Bun.spawn>;
     try {
-      proc = Bun.spawn(cmd, { cwd: t.workdir, stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, PWD: resolve(t.workdir) } });
+      if (this.id === "vibe-api-acp") {
+        if (!env.TF_MISTRAL_API_KEY?.trim()) return done(false, "Mistral API requires TF_MISTRAL_API_KEY");
+        if (t.wrap) return done(false, "Mistral API Vibe profile requires a local ACP process");
+        apiHome = mkdtempSync(join(tmpdir(), "tfab-vibe-api-"));
+        writeFileSync(join(apiHome, "config.toml"), `active_model = "zai-glm-5-4"
+[[providers]]
+name = "tfab-mistral-api"
+api_base = "https://api.mistral.ai/v1"
+api_key_env_var = "TF_MISTRAL_API_KEY"
+backend = "mistral"
+preserve_api_base = true
+[[models]]
+name = "zai-glm-5-4"
+alias = "zai-glm-5-4"
+provider = "tfab-mistral-api"
+`);
+        env.VIBE_HOME = apiHome;
+      }
+      proc = Bun.spawn(cmd, { cwd: t.workdir, stdin: "pipe", stdout: "pipe", stderr: "pipe", env });
     } catch (e) {
+      if (apiHome) await sh(["/bin/rm", "-rf", "--", apiHome], { timeoutMs: 3000 });
       return done(false, failureSummary(bin, this.agent.loginCmd, String(e), 127));
     }
     const stdin = proc.stdin as import("bun").FileSink;
@@ -167,6 +231,7 @@ export class AcpHarness implements Harness {
     const message: string[] = [];
     const denied: string[] = [];
     let toolCalls = 0, costUsd = 0;
+    let updIn: number | undefined, updOut: number | undefined, updCached: number | undefined;
     let reportedModel: string | undefined; // the model that actually answered, when the agent says
     const permissions = { allowed: 0, denied: 0, byRule: 0 };
     const touched = new Set<string>();
@@ -222,6 +287,11 @@ export class AcpHarness implements Harness {
         else if (u.sessionUpdate === "tool_call_update") for (const l of u.locations ?? []) touch(l?.path);
         else if (u.sessionUpdate === "usage_update") {
           if (u.cost?.currency === "USD") costUsd = Number(u.cost.amount) || costUsd;
+          if (typeof u.usage?.inputTokens === "number") updIn = u.usage.inputTokens;
+          if (typeof u.usage?.outputTokens === "number") updOut = u.usage.outputTokens;
+          if (typeof (u.usage?.cachedReadTokens ?? u.usage?.cacheReadInputTokens) === "number") {
+            updCached = Number(u.usage?.cachedReadTokens ?? u.usage?.cacheReadInputTokens);
+          }
           const m = u._meta?.["_claude/model"]; // claude-agent-acp names the concrete model; "default" or "sonnet" is only an alias
           if (typeof m === "string" && m) reportedModel = m;
         }
@@ -268,13 +338,28 @@ export class AcpHarness implements Harness {
       const mode = EDIT_MODES.find((m) => modes.includes(m));
       if (mode && mode !== s.modes?.currentModeId) await conn.request("session/set_mode", { sessionId, modeId: mode });
       const modelOpt = (s.configOptions ?? []).find((o: any) => o.category === "model");
+      const thoughtOpt = (s.configOptions ?? []).find((o: any) =>
+        o.category === "thought_level" || o.category === "thinking" || o.id === "thought_level" || o.id === "thinking" || o.id === "reasoning_effort"
+      );
       if (this.model && !this.agent.modelArgs) {
         // Pick the model in the session: a config option, or the older session/set_model.
+        // Also supports `model:effort` (e.g. `gemini-4-neon:medium`) when the agent exposes a thought_level option.
+        const { model: baseModel, effort } = splitModelEffort(this.model);
         const values: string[] = (modelOpt?.options ?? []).map((o: any) => String(o.value));
         const ids: string[] = (s.models?.availableModels ?? []).map((m: any) => String(m.modelId));
-        if (modelOpt && values.includes(this.model)) await conn.request("session/set_config_option", { sessionId, configId: modelOpt.id, value: this.model });
-        else if (ids.includes(this.model)) await conn.request("session/set_model", { sessionId, modelId: this.model });
-        else throw new RpcError(-1, `${bin} does not offer the model "${this.model}" (it offers: ${[...values, ...ids].join(", ") || "none listed"})`);
+        if (modelOpt && values.includes(this.model)) {
+          await conn.request("session/set_config_option", { sessionId, configId: modelOpt.id, value: this.model });
+        } else if (ids.includes(this.model)) {
+          await conn.request("session/set_model", { sessionId, modelId: this.model });
+        } else if (baseModel && effort && modelOpt && values.includes(baseModel)) {
+          await conn.request("session/set_config_option", { sessionId, configId: modelOpt.id, value: baseModel });
+          if (thoughtOpt) {
+            const tVals: string[] = (thoughtOpt.options ?? []).map((o: any) => String(o.value));
+            if (tVals.includes(effort)) await conn.request("session/set_config_option", { sessionId, configId: thoughtOpt.id, value: effort });
+          }
+        } else {
+          throw new RpcError(-1, `${bin} does not offer the model "${this.model}" (it offers: ${[...values, ...ids].join(", ") || "none listed"})`);
+        }
       }
       const chosenModel: string | undefined = this.model ?? modelOpt?.currentValue ?? s.models?.currentModelId;
 
@@ -282,8 +367,17 @@ export class AcpHarness implements Harness {
       const usedModel = reportedModel ?? chosenModel;
       const text = message.join("").trim();
       const notes = [`${toolCalls} tool call${toolCalls === 1 ? "" : "s"}`, ...(denied.length ? [`refused: ${denied.slice(0, 3).join("; ")}`] : [])].join(" · ");
-      const extra = { costUsd, tokensIn: r?.usage?.inputTokens, tokensOut: r?.usage?.outputTokens, model: usedModel, touched: [...touched].sort(), permissions };
+      const extra = {
+        costUsd,
+        tokensIn: r?.usage?.inputTokens ?? updIn,
+        tokensOut: r?.usage?.outputTokens ?? updOut,
+        tokensCached: r?.usage?.cachedReadTokens ?? r?.usage?.cacheReadInputTokens ?? updCached,
+        model: usedModel,
+        touched: [...touched].sort(),
+        permissions,
+      };
       if (timedOut) return done(false, `${bin} timed out`, extra);
+      if (toolCalls === 0 && isLimited(text) && /^(?:⚠\uFE0F?\s*|error:\s*)|\bresets? in\b/i.test(text)) return done(false, tail(text, 1500), extra);
       if (r?.stopReason !== "end_turn") return done(false, `${bin} stopped: ${r?.stopReason ?? "no reason"} (${notes})`, extra);
       return done(true, tail(`${text || "(no message)"}\n[${notes}]`, 1500), extra);
     } catch (e: any) {
@@ -297,6 +391,7 @@ export class AcpHarness implements Harness {
       try { stdin.end(); } catch { /* already closed */ }
       proc.kill();
       await Promise.race([Promise.all([reading, proc.exited]), Bun.sleep(3000)]);
+      if (apiHome) await sh(["/bin/rm", "-rf", "--", apiHome], { timeoutMs: 3000 });
     }
   }
 }

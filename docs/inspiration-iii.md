@@ -39,3 +39,23 @@ Other notable claims:
 ## Not adopting
 - **Microsecond call benchmarks as headline marketing.** Our proof points are outcomes (accept rate, cost per task, CVE time-to-fix), not raw speed.
 - **Unsourced statistics on landing pages** (e.g. "70% of development time"). Rule kept: publish only what the ledger can back up.
+
+---
+
+## Multi-Component UI Analysis (iii.dev / iii-console) & Adaptation for Taktfab Cockpit
+
+Reviewed 2026-12-03 against `https://iii.dev/` and `iii-console` (ADE).
+
+### What makes iii's UI effective
+1. **Modular multi-component workspace shell**: Instead of a single vertically stacked dashboard, `iii-console` uses a tab/rail workspace (`Chat`, `Traces`, `Workers`, plus dynamically registered capability panes) so each operational concern stays focused and uncluttered.
+2. **Dark-first high-contrast developer aesthetic**: Deep charcoal canvas (`#0b0b0b`), subtle translucent chrome, crisp 1px borders, monospace tabular metrics, and pixel/geometric accents with explicit motion-off support.
+3. **Trace-native split inspector**: Clicking any worker, span, or event opens an inline detail pane with logs, latency percentiles (`p50`/`p95`/`p99`), and causal trace hierarchy rather than forcing log scraping.
+4. **Capability-driven component registration**: Only active/connected workers inject UI views — unused subsystems never add empty boilerplate cards.
+
+### How we adapt it to Taktfab (without React/build bloat or ELv2 lock-in)
+Keep Taktfab's zero-dependency single-binary cockpit (`src/server.ts`) while incrementally adopting the layout architecture:
+- **UI-1 — Tabbed Workspace Shell & Capability-Gated Nav Rail**: Replace the long vertical scroll with left/top tabs (`Pipeline`, `Platforms & Costs`, `Plant / Harnesses`, `Traces & Ledger`, `Gates`, `Ops`, `Growth`, `Memory`), hiding unconfigured modules (e.g. `Ops`, `Growth`) behind a compact toggle.
+- **UI-2 — Split-Pane Stage & Artifact Inspector**: Clicking any slice (`227a`/`227b`/`227c`) or ledger event opens a right-hand inspector drawer showing `gate.md` failures, `review.md` risks/verdict, escalation history, and per-call token/cost details.
+- **UI-3 — Live Plant / Harness Health View**: Surface live provider connectivity (Codex, Mistral Vibe, OpenCode free/Go, Antigravity, Claude, local models, scanners) with real-time status, latency `p50`/`p95`, billing mode (`API`/`SUB`/`FREE`), and quota countdowns.
+- **UI-4 — ⌘K Command Palette & Motion Toggle**: Keyboard-first bar for jumping to jobs/slices, approving/rejecting Jidoka gates, toggling Andon, starting `tfab drive` / `tfab task`, and toggling reduced motion + dark/light theme.
+- **UI-5 — Trace Waterfall View**: Render each job/slice as an interactive horizontal timeline waterfall (Plan → Build tries → Gate → Review rounds → Merge) showing where wall-clock time and token dollars were spent.

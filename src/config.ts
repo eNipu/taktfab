@@ -514,6 +514,8 @@ function autopilotConfig(raw: any): Config["autopilot"] {
         ...(t.builder ? { builder: String(t.builder) } : {}),
         ...(t.verifier ? { verifier: String(t.verifier) } : {}),
         ...(t.fallback_tester || t.fallbackTester ? { fallbackTester: String(t.fallback_tester ?? t.fallbackTester) } : {}),
+        ...(Array.isArray(t.candidates) ? { candidates: t.candidates.map(String) } : {}),
+        ...(Array.isArray(t.reviewer_candidates ?? t.reviewerCandidates) ? { reviewerCandidates: (t.reviewer_candidates ?? t.reviewerCandidates).map(String) } : {}),
       };
     }
   }

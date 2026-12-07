@@ -525,11 +525,13 @@ Decided (see [docs/decisions.md](docs/decisions.md)):
 - **Sales and marketing:** a first-party plugin "Growth Line", not core and not a separate product (D9).
 - **Least context by construction**, and **three chokepoints** for complete data accounting (D10).
 
-v0.2 design docs:
+v0.2 design & live architecture docs:
+- [docs/architecture.md](docs/architecture.md): **live implemented architecture (Dec 2026)** — end-to-end flowcharts, multi-vendor harnesses, accurate token/cost accounting, 5-stage Cockpit, and the de-biased Factory Brain & 2-pass blind AI Arena.
 - [docs/harnesses.md](docs/harnesses.md): harness tiers, comparison, the Harness contract, bring-your-own harness.
 - [docs/brain.md](docs/brain.md): Heijunka planner, Kitting context engine, monorepo context spine, budgets.
 - [docs/governance.md](docs/governance.md): Toolcrib, Poka-yoke, Trace & data flow, Lines.
 - [docs/workitems.md](docs/workitems.md): goals → epics → stories → tasks → runs, requirements and ADRs as agent context, the board, and the requirement-to-production thread (D11).
+- [docs/inspiration-iii.md](docs/inspiration-iii.md): multi-component Cockpit UI analysis and incremental enhancement backlog.
 
 Deeper docs:
 - [docs/business.md](docs/business.md): monetization, pricing, the Community Fitness Index data moat, positioning, and go-to-market.

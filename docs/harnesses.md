@@ -32,6 +32,7 @@ So we use **one contract and several tiers of control**:
 | **Pi** (pi-mono, now under `@earendil-works`) | MIT · TypeScript | SDK in-process, RPC over stdio | Minimal (read/write/edit/bash), system prompt under 1k tokens, TS extension system, Agent Skills, `pi-ai` multi-provider layer | Small team; npm scope moved (`@mariozechner` → `@earendil-works`); not sandboxed by default | **Native harness core (L3)** |
 | **OpenCode** | MIT · TS/Go | `opencode serve` (OpenAPI 3.1, JS SDK), `run --attach` | Full product, 75+ providers, agents, MCP, LSP, strong community | Heavier and opinionated; harder to fully control context | **First-class external (L2)** |
 | **Claude Code** | Proprietary | ACP (Zed adapter), headless `-p`, hooks | Top-tier coding quality, skills, subagents, hooks | Vendor-only models; subscription usable only inside Claude Code itself | External (L1), "own-subscription" mode |
+| **Factory Droid** | Factory CLI | `droid exec` | Select with `tfab task ... --builder droid` after signing in to Droid. Use `droid@<model>` to pin the model. | File tools only, no request_context MCP | External CLI |
 | **Codex CLI** | Apache-2.0 · Rust | `codex-acp`, `codex exec` | Strong on long tasks; open source | OpenAI-centric | External (L1) |
 | **Gemini CLI** | Apache-2.0 · TS | Native ACP | Huge context window, generous free tier | Google-centric | External (L1); good for "read the whole monorepo" research steps |
 | **Hermes Agent** | MIT · Python | Headless | Self-improving memory and skills | Personal-assistant focus; Python | External (L0); a source of ideas for Kaizen |
@@ -116,3 +117,13 @@ image: ghcr.io/me/my-harness:0.3.1     # bay image with the harness preinstalled
 | Kaizen night shift | Native + local model | — | Off-peak, free |
 
 The ledger replaces this table as soon as it has data.
+
+## Usage and quota
+
+The cockpit shows TFAB-recorded calls and token counters by platform and agent model. Codex and Droid use their structured CLI events, and ACP adapters use usage fields returned by the agent. A missing-counter marker means some calls did not report usage. API costs may be estimates and exclude subscription fees.
+
+Run `bun src/cli.ts quota --live` for current Codex and Antigravity account windows. The cockpit refreshes these windows every minute. Antigravity reports separate quota for Gemini and Claude/GPT. On a live drive, TFAB reads both providers at startup and skips pools that report zero remaining with a future reset. Other reset dates come from provider errors, manual limits, or TFAB's estimated windows. Factory Droid and Droid Core have separate ledger pools. For Factory account-wide quota, use Droid's `/limits`.
+
+The local `factory.yaml` includes Factory Droid’s account default, Droid Core DeepSeek V4 Pro, Pi DeepSeek V4 Pro, Antigravity Claude, and Mistral Vibe GLM 5.3. The GLM 5.4 arm requires both a Vibe ACP model entry and a Mistral credential with access to `zai-glm-5-4`.
+
+Vibe subscription runs use the `mistral-vibe` pool. TFAB shows the API-equivalent token value for those runs. The dedicated GLM 5.4 route uses the `mistral-api` pool and appears as API usage. It is eligible for complex builds when `TF_MISTRAL_API_KEY` contains a Mistral Console API key. The API route starts Vibe with a temporary profile, keeping its model setup separate from the normal Vibe login. TFAB does not receive the account-wide EUR balance or enforce the provider's included credit limit.

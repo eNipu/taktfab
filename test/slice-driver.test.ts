@@ -162,6 +162,43 @@ describe("slice-driver parsers & dispatch", () => {
     const dAfterClaudeLimit = dispatchSlice({ id: "1e", title: "Builder quota fallback", tier: "hard", risk: "high" }, cfg, ledger);
     expect(parseArm(dAfterClaudeLimit.builder).harness).not.toBe("claude-code");
     expect(dAfterClaudeLimit.builder).toBe("gemini-cli");
+
+    // Multi-vendor complexity routing with availability + quota filtering (OpenCode free -> Vibe -> Codex -> Gemini)
+    const mvCfg = testConfig({
+      autopilot: {
+        tiers: {
+          easy: {
+            builder: "opencode:opencode/deepseek-v4.1-flash-free",
+            tester: "vibe-acp@mistral-medium-latest",
+            verifier: "vibe-acp@mistral-medium-latest",
+            candidates: ["opencode:opencode/deepseek-v4.1-flash-free", "vibe-acp@zai-glm-5-3-flash-vibe-free", "opencode:opencode-go/deepseek-v4.1-flash"],
+            reviewer_candidates: ["vibe-acp@mistral-medium-latest", "agy-acp@gemini-4-neon-medium"],
+          },
+          complex: {
+            planner: "codex@gpt-6.2-sol:medium",
+            builder: "codex@gpt-6.2-sol:medium",
+            tester: "agy-acp@gemini-4-neon-medium",
+            verifier: "agy-acp@gemini-4-neon-medium",
+            candidates: ["codex@gpt-6.2-sol:medium", "vibe-acp@mistral-large-4-0:high", "opencode:opencode-go/qwen4-max"],
+            reviewer_candidates: ["agy-acp@gemini-4-neon-medium", "vibe-acp@mistral-large-4-0:medium"],
+          },
+        },
+      },
+    });
+    const mvLedger = new Ledger(":memory:");
+    // Easy task picks OpenCode free first; when opencode-free is limited, falls back to Mistral Vibe free!
+    expect(dispatchSlice({ id: "m0", title: "Fix typo in README", tier: "small", risk: "normal" }, mvCfg, mvLedger).builder).toBe("opencode:opencode/deepseek-v4.1-flash-free");
+    mvLedger.append("q3", "quota.limited", { pool: "opencode-free", resetsAt: future });
+    expect(dispatchSlice({ id: "m1", title: "Fix typo in README", tier: "small", risk: "normal" }, mvCfg, mvLedger).builder).toBe("vibe-acp@zai-glm-5-3-flash-vibe-free");
+    // Complex task picks Codex 6.2 Sol Medium with Vibe + OpenCode Go in escalationChain, and skips unavailable arms!
+    const availNoCodex = new Set(["vibe-acp@mistral-large-4-0:high", "vibe-acp@mistral-large-4-0:medium", "opencode:opencode-go/qwen4-max", "agy-acp@gemini-4-neon-medium"]);
+    const dNoCodex = dispatchSlice({ id: "m2", title: "Migration engine", tier: "hard", risk: "high" }, mvCfg, mvLedger, availNoCodex);
+    expect(dNoCodex.builder).toBe("vibe-acp@mistral-large-4-0:high");
+    expect(dNoCodex.reviewer).toBe("agy-acp@gemini-4-neon-medium");
+    expect(dNoCodex.escalationChain[0]!.builderCandidates).toContain("opencode:opencode-go/qwen4-max");
+    // Unconfigured legacy fallbacks must never leak into explicitly configured tier candidates
+    expect(dNoCodex.escalationChain[0]!.builderCandidates).not.toContain("codex-acp@gpt-5.4");
+    expect(dNoCodex.escalationChain[0]!.builderCandidates).not.toContain("gemini-cli");
   });
 });
 

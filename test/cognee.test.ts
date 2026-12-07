@@ -119,6 +119,57 @@ describe("Cognee as Cortex's index", () => {
     } finally { s2.stop(true); }
   });
 
+  test("session, shared-session, and persistent memory scopes isolate cleanly across roles and sessions in Cortex + Cognee", async () => {
+    reset();
+    const c = cortex();
+    // Persistent project memory (available in all sessions)
+    const pers = await c.remember(human("Money amounts use integer cents across every service."));
+    // Shared session memory for job-154 (visible to builder AND reviewer in job-154, hidden from job-155)
+    const shared154 = await c.remember({
+      scope: "shared-session", sessionId: "job-154", trust: "evidence",
+      provenance: { run: "job-154", by: "planner", evidence: ["plan.json"] },
+      text: "Shared handoff for job-154: keep money rounding helpers in session.rs.",
+    });
+    // Private session memory for builder in job-154 (visible ONLY to builder in job-154)
+    const privBuilder154 = await c.remember({
+      scope: "session", sessionId: "job-154", role: "builder", trust: "evidence",
+      provenance: { run: "job-154", by: "gate", evidence: ["154c:gate#1"] },
+      text: "Builder scratchpad: money test failed on empty cents list.",
+    });
+    // Private session memory for job-155 (must NOT leak into job-154)
+    const otherSession = await c.remember({
+      scope: "shared-session", sessionId: "job-155", trust: "evidence",
+      provenance: { run: "job-155", by: "planner", evidence: ["plan.json"] },
+      text: "Unrelated job-155 money summary note.",
+    });
+
+    expect(datasetName({ scope: "session", sessionId: "job-154", role: "builder" })).toBe("taktfab-session-job-154-builder");
+    expect(datasetName({ scope: "shared-session", sessionId: "job-154" })).toBe("taktfab-shared-session-job-154");
+
+    // Builder in job-154 sees: private builder session + shared job-154 + persistent project (NOT job-155)
+    wrapped = true;
+    const relB = (await c.indexScores("money rounding", "builder", "p-1", "job-154"))!;
+    const recB = c.recall({ query: "money rounding", role: "builder", project: "p-1", sessionId: "job-154", relevance: relB });
+    const idsB = recB.memories.map((m) => m.id);
+    expect(idsB).toContain(privBuilder154.id);
+    expect(idsB).toContain(shared154.id);
+    expect(idsB).toContain(pers.id);
+    expect(idsB).not.toContain(otherSession.id);
+    const formatted = c.formatRecallForPrompt(recB);
+    expect(formatted).toContain("### Session Memory");
+    expect(formatted).toContain("### Shared Session Memory");
+    expect(formatted).toContain("### Persistent Memory");
+
+    // Reviewer in job-154 sees: shared job-154 + persistent project (NOT builder's private session, NOT job-155)
+    const relR = (await c.indexScores("money rounding", "reviewer", "p-1", "job-154"))!;
+    const recR = c.recall({ query: "money rounding", role: "reviewer", project: "p-1", sessionId: "job-154", relevance: relR });
+    const idsR = recR.memories.map((m) => m.id);
+    expect(idsR).toContain(shared154.id);
+    expect(idsR).toContain(pers.id);
+    expect(idsR).not.toContain(privBuilder154.id);
+    expect(idsR).not.toContain(otherSession.id);
+  });
+
   test("config: kind cognee, default port 8000, secrets from env:", () => {
     process.env.TF_TEST_COGNEE = "s3cret";
     expect(normalize({ memory: { index: { kind: "cognee", user: "a@b", password: "env:TF_TEST_COGNEE" } } }, tmp()).memory.index)

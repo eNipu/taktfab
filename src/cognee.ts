@@ -25,7 +25,7 @@ import { type MemoryIndex, namespace } from "./mem0";
 
 export interface CogneeAuth { apiKey?: string; user?: string; password?: string }
 
-export const datasetName = (m: Pick<Memory, "scope" | "role" | "project">) => namespace(m).replace(/[^A-Za-z0-9_-]+/g, "-");
+export const datasetName = (m: Pick<Memory, "scope" | "role" | "project" | "sessionId">) => namespace(m).replace(/[^A-Za-z0-9_-]+/g, "-");
 
 const ID = /\[(m-[a-z0-9]+)\]/;
 
@@ -116,7 +116,7 @@ export class CogneeIndex implements MemoryIndex {
     await this.cognify([datasetName(m)]);
   }
 
-  async remove(id: string, m: Pick<Memory, "scope" | "role" | "project">) {
+  async remove(id: string, m: Pick<Memory, "scope" | "role" | "project" | "sessionId">) {
     const ds = await this.datasetId(datasetName(m));
     if (!ds) return;
     for (const x of await this.items(ds)) {
@@ -124,9 +124,16 @@ export class CogneeIndex implements MemoryIndex {
     }
   }
 
-  async search(query: string, q: { role?: string; project?: string }, k = 20) {
-    const wanted = [datasetName({ scope: "org" }), ...(q.project ? [datasetName({ scope: "project", project: q.project })] : []),
-      ...(q.role ? [datasetName({ scope: "agent", role: q.role })] : [])];
+  async search(query: string, q: { role?: string; project?: string; sessionId?: string }, k = 20) {
+    const wanted = [
+      datasetName({ scope: "org" }),
+      ...(q.project ? [datasetName({ scope: "project", project: q.project })] : []),
+      ...(q.role ? [datasetName({ scope: "agent", role: q.role })] : []),
+      ...(q.sessionId ? [
+        datasetName({ scope: "shared-session", sessionId: q.sessionId }),
+        datasetName({ scope: "session", sessionId: q.sessionId, role: q.role ?? "any" }),
+      ] : []),
+    ];
     const datasets: string[] = [], items = new Set<string>();
     for (const n of wanted) {
       const ds = await this.datasetId(n);

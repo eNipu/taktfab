@@ -53,10 +53,16 @@ export function armKey(harness: string, model?: string): string {
 
 export function costSource(harness: string, model?: string, apiKeyMode = false): CostSource {
   if (harness.startsWith("scripted:")) return "local";
-  if (["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli"].includes(harness)) {
+  if (["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli", "agy-acp", "droid"].includes(harness)) {
     return apiKeyMode || model?.startsWith("api:") ? "api" : "subscription";
   }
   const m = model ?? harness.split(":").slice(1).join(":");
+  if (harness === "vibe-api-acp") return "api";
+  if (harness === "vibe" || harness === "vibe-acp") {
+    return /-free$/i.test(m) ? "local" : apiKeyMode || m.startsWith("api:") ? "api" : "subscription";
+  }
+  if (/^opencode-go\//i.test(m)) return "subscription";
+  if (/-free$/i.test(m)) return "local";
   return /^(ollama|lmstudio|mlx|vllm)\//.test(m) ? "local" : "api";
 }
 

@@ -1,0 +1,181 @@
+# Taktfab multi-vendor complexity-routed factory configuration
+# Connects Codex 6.2 Sol (Medium), Antigravity Gemini 4 Neon (Medium),
+# Mistral Vibe (free + Mistral Large 4 / Medium API), OpenCode (free + OpenCode Go subscription),
+# Claude Code, Factory Droid, and Pi with DeepSeek V4 Pro.
+
+factory:
+  name: aegistara-factory
+  commercial: false
+  timezone: Europe/Berlin
+
+state:
+  store: sqlite://./.taktfab/ledger.db
+
+memory:
+  source_of_truth: git://./.taktfab/memory
+  budget_tokens: 1200
+  index:
+    kind: cognee
+    url: http://127.0.0.1:8020
+  provenance: required
+  untrusted_writes: review
+
+queue:
+  driver: inproc
+
+runtime:
+  driver: local
+  defaults:
+    timeout: 15m
+    network: none
+
+commits:
+  no_signature: true
+
+budgets:
+  per_run_usd: 5
+  per_day_usd: 50
+  on_exceed: gate
+
+quotas:
+  claude:        { window: 5h }
+  chatgpt:       { window: 5h }
+  antigravity:   { window: 5h }
+  mistral-vibe:  { window: 5h }
+  vibe-free:     { window: 1h }
+  opencode-go:   { window: 5h }
+  opencode-free: { window: 1h }
+  gemini:        { window: 24h }
+
+routing:
+  strategy: bandit
+  objective: { quality: 1.0, cost: 0.3, latency: 0.1 }
+  cascade: true
+
+roles:
+  architect:
+    harness: codex@gpt-6.2-sol:medium
+    tools: [repo.read, memory.org, memory.project]
+    autonomy: L0
+  builder:
+    harness: ledger
+    candidates:
+      - vibe-acp@mistral-large-4-0:medium
+      - vibe-acp@zai-glm-5-3
+      - codex@gpt-6.2-sol:medium
+      - "opencode:opencode-go/qwen3.8-max"
+      - agy-acp@gemini-4-neon-medium
+      - "opencode:opencode/deepseek-v4.1-flash-free"
+      - claude-code@sonnet
+    tools: [bay.full]
+    autonomy: L2
+  tester:
+    harness: ledger
+    candidates:
+      - agy-acp@gemini-4-neon-medium
+      - vibe-acp@mistral-large-4-0:medium
+      - "opencode:opencode-go/deepseek-v4-pro"
+      - codex@gpt-6.2-sol:medium
+      - claude-code@sonnet
+    tools: [bay.full]
+    seals_acceptance_tests: true
+    autonomy: L2
+  security:
+    harness: codex@gpt-6.2-sol:medium
+    tools: [gitleaks, osv-scanner]
+    can_block: true
+    autonomy: L1
+  ops:
+    harness: codex@gpt-6.2-sol:medium
+    tools: [runbooks.*, prod.read]
+    prod_write: runbooks_only
+    autonomy: { staging: L3, prod: L4_gated }
+
+autopilot:
+  max_consecutive_failures: 2
+  tiers:
+    # Tier 0 uses Vibe GLM Flash for lightweight work.
+    easy:
+      planner: codex@gpt-6.2-sol:medium
+      builder: vibe-acp@zai-glm-5-3-flash
+      tester: vibe-acp@mistral-medium-latest
+      verifier: vibe-acp@mistral-medium-latest
+      fallback_tester: agy-acp@gemini-4-neon-medium
+      candidates:
+        - "opencode:opencode/deepseek-v4.1-flash-free"
+        - vibe-acp@zai-glm-5-3-flash-vibe-free
+        - droid@deepseek-v4-pro
+        - "opencode:opencode-go/deepseek-v4.1-flash"
+        - vibe-acp@mistral-medium-latest
+        - codex@gpt-6.2-sol:low
+        - agy-acp@gemini-4-neon-low
+        - claude-code@haiku
+      reviewer_candidates:
+        - vibe-acp@mistral-medium-latest
+        - agy-acp@gemini-4-neon-medium
+        - "opencode:opencode-go/qwen3.8-flash"
+        - codex@gpt-6.2-sol:medium
+        - claude-code@sonnet
+
+    # Tier 1 starts with Vibe Mistral Large and uses a different model family for review.
+    standard:
+      planner: codex@gpt-6.2-sol:medium
+      builder: vibe-acp@mistral-large-4-0:medium
+      tester: agy-acp@gemini-4-neon-medium
+      verifier: agy-acp@gemini-4-neon-medium
+      fallback_tester: vibe-acp@mistral-large-4-0:medium
+      candidates:
+        - codex@gpt-6.2-sol:medium
+        - "opencode:opencode-go/qwen4-max"
+        - "opencode:opencode-go/deepseek-v4-pro"
+        - agy-acp@gemini-4-neon-medium
+        - vibe-acp@mistral-large-4-0:medium
+        - claude-code@sonnet
+        - droid
+        - pi@deepseek/deepseek-v4-pro
+        - agy-acp@claude-sonnet-5-5-medium
+        - vibe-acp@zai-glm-5-3
+        - droid@deepseek-v4-pro
+      reviewer_candidates:
+        - agy-acp@gemini-4-neon-medium
+        - agy-acp@claude-sonnet-5-5-medium
+        - droid@deepseek-v4-pro
+        - codex@gpt-6.2-sol:medium
+        - "opencode:opencode-go/deepseek-v4-pro"
+        - vibe-acp@mistral-large-4-0:medium
+        - claude-code@opus
+
+    # Tier 2 includes the separately authenticated GLM 5.4 API route.
+    complex:
+      planner: codex@gpt-6.2-sol:medium
+      builder: codex@gpt-6.2-sol:medium
+      tester: agy-acp@gemini-4-neon-medium
+      verifier: agy-acp@gemini-4-neon-medium
+      fallback_tester: vibe-acp@mistral-large-4-0:medium
+      candidates:
+        - codex@gpt-6.2-sol:medium
+        - vibe-acp@mistral-large-4-0:high
+        - agy-acp@claude-opus-5-5-high
+        - vibe-api-acp@zai-glm-5-4
+        - "opencode:opencode-go/qwen4-max"
+        - "opencode:opencode-go/deepseek-v4-pro"
+        - agy-acp@gemini-4-neon-medium
+        - droid
+        - vibe-acp@zai-glm-5-3
+        - droid@deepseek-v4-pro
+        - claude-code@opus
+      reviewer_candidates:
+        - agy-acp@gemini-4-neon-medium
+        - agy-acp@claude-sonnet-5-5-medium
+        - droid@deepseek-v4-pro
+        - codex@gpt-6.2-sol:medium
+        - "opencode:opencode-go/deepseek-v4-pro"
+        - vibe-acp@mistral-large-4-0:medium
+        - claude-code@opus
+
+gates:
+  G1_design: { approve: human }
+  G2_merge: { when: "risk < 30", approve: auto, else: human }
+  G3_prod: { approve: human, canary: 5%, auto_rollback: slo_burn }
+  G4_external: { approve: human, always: true }
+  G_sec: { when: "severity >= high", approve: human }

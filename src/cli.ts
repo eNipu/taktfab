@@ -1,5 +1,11 @@
 #!/usr/bin/env bun
+import { readProviderUsage } from "./provider-usage";
 // tfab — the Taktfab command line.
+// Never route local loopback services (Cognee, Mem0, Cockpit, Ollama) through an outer HTTP proxy.
+for (const k of ["NO_PROXY", "no_proxy"]) {
+  const cur = process.env[k] ?? "";
+  if (!cur.includes("127.0.0.1")) process.env[k] = cur ? `${cur},127.0.0.1,localhost` : "127.0.0.1,localhost";
+}
 import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { driverAvailable } from "./bay";
@@ -9,6 +15,7 @@ import { fitnessRows, observeOutcomes, summarize } from "./fitness";
 import { Foreman, type RunState } from "./foreman";
 import { GrowthLine } from "./growth";
 import { makeHarness } from "./harness";
+import { ACP_AGENTS } from "./acp";
 import { Notifier } from "./notify";
 import { postizSend } from "./postiz";
 import { twentyCrm } from "./twenty";
@@ -42,7 +49,7 @@ Usage:
   tfab ledger [--run r] [--verify] [--jsonl]   the hash-chained event ledger (--jsonl exports it)
   tfab fitness [--observe] [--json] which agent wins which kind of task;
                                     --observe first checks git for reverts and human edits
-  tfab quota                        subscription windows: used, learned limit, resets
+  tfab quota [--live] [--json]        subscription windows: used, learned limit, resets
   tfab flow [--days 30] [--json]    where your data went: sources → agents → destinations
   tfab mcp scan                     admission scan of mcp.servers: tool poisoning, pins
   tfab mcp serve                    MCP server on stdio — Superplane (or any MCP client) drives
@@ -111,6 +118,15 @@ Usage:
   tfab drive [--repo ../AegisTARA] [--job <id>] [--max-jobs 1] [--dry] [--no-merge] [--no-ci] [--json]
                                     drive a repo's native factory/ (backlog.md, board.json, plan.json,
                                     verify.py, board.py) across Claude/Codex/Gemini/local with upward cascade
+  tfab trace-export --run ID        send harness timing, model and token metadata to Langfuse
+  tfab brain [--json]               inspect the Factory Brain's learned model Elo, quantitative scores,
+                                    win rates by category, failure modes, and head-to-head duel history
+  tfab duel --arms A,B --goal "<g>" --test "<cmd>" [--repo .] [--judge C] [--max-lines 200] [--json]
+                                    run two models head-to-head in isolated clones with deterministic scoring
+                                    and a blind 3rd-family AI quantitative judge; persists into the Brain
+  tfab eval --arms A,B [--judge C] [--json]
+                                    run the deterministic synthetic calibration suite head-to-head across
+                                    models to train the Factory Brain before production routing
 
 Global flags: --config <factory.yaml> --driver local|docker|apple-container|smolvm|kata`;
 
@@ -255,10 +271,17 @@ async function main() {
       const a = await driverAvailable(d);
       console.log(`  ${a.ok ? "✓" : "○"} ${d.padEnd(16)} ${C.dim(a.detail)}${d === cfg.driver ? C.bold("  ← configured") : ""}`);
     }
-    console.log(C.bold("Harnesses"));
-    for (const h of ["claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli", "opencode"]) {
+    console.log(C.bold("Harnesses (local availability)"));
+    for (const h of ["droid", "claude-code", "codex", "vibe", "opencode", "pi", ...Object.keys(ACP_AGENTS)]) {
       const ok = await makeHarness(h).available();
       console.log(`  ${ok ? "✓" : "○"} ${h}`);
+    }
+    const oc = await sh(["opencode", "models"], { timeoutMs: 8_000 });
+    if (oc.code === 0) {
+      const ms = oc.stdout.split("\n").map((l) => l.trim()).filter((l) => l.includes("/"));
+      const freeN = ms.filter((m) => /-free$/i.test(m)).length;
+      const goN = ms.filter((m) => /^opencode-go\//i.test(m)).length;
+      console.log(C.dim(`    opencode catalog: ${ms.length} models (${freeN} free, ${goN} opencode-go subscription)`));
     }
     console.log(C.bold("Local models"));
     try {
@@ -435,20 +458,32 @@ async function main() {
     }
     if (sub === "search") {
       const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
-      const r = cortex.recall({ query: pos.slice(2).join(" "), project: await projectKey(repo), role: typeof flags.role === "string" ? flags.role : undefined, budgetTokens: 100_000 });
+      const sessionId = typeof flags.session === "string" ? flags.session : undefined;
+      const role = typeof flags.role === "string" ? flags.role : undefined;
+      const proj = await projectKey(repo);
+      const query = pos.slice(2).join(" ");
+      const rel = await cortex.indexScores(query, role, proj, sessionId);
+      const r = cortex.recall({ query, project: proj, role, sessionId, relevance: rel, budgetTokens: 100_000 });
       for (const m of r.memories) console.log(`${C.dim(m.score.toFixed(2))} ${memLine(m)}`);
       return;
     }
     if (sub === "add") {
       const text = pos.slice(2).join(" ");
       const scope = (typeof flags.scope === "string" ? flags.scope : "project") as Scope;
-      if (!text || !["project", "agent", "org"].includes(scope)) { console.error('usage: tfab memory add "<text>" [--scope project|agent|org] [--role builder] [--repo .]'); process.exit(2); }
+      if (!text || !["session", "shared-session", "project", "agent", "org"].includes(scope)) { console.error('usage: tfab memory add "<text>" [--scope session|shared-session|project|agent|org] [--session id] [--role builder] [--repo .]'); process.exit(2); }
       const role = typeof flags.role === "string" ? flags.role : undefined;
+      const sessionId = typeof flags.session === "string" ? flags.session : undefined;
       const project = scope === "project" ? await projectKey(resolve(typeof flags.repo === "string" ? flags.repo : ".")) : undefined;
-      const w = await cortex.remember({ scope, role, project, trust: "human", text, provenance: { by: "cli", evidence: [] } });
+      const w = await cortex.remember({ scope, role, project, sessionId, trust: "human", text, provenance: { by: "cli", evidence: [] } });
       if (w.duplicateOf) return console.log(C.dim(`already known as ${w.duplicateOf}`));
       if (w.pending) return console.log(C.sig(`memory PR ${w.id}: needs review (${w.why})`) + C.dim(` · tfab memory accept ${w.id}`));
       return console.log(`remembered ${w.id} ${C.dim(`→ ${join(cortex.cfg.dir, w.path)}`)}`);
+    }
+    if (sub === "seed") {
+      const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+      const { seedLessonsToCortex } = await import("./slice-driver");
+      const n = await seedLessonsToCortex(cortex, join(repo, "factory", "lessons.md"), await projectKey(repo));
+      return console.log(`seeded ${n} lesson memor${n === 1 ? "y" : "ies"} from ${join(repo, "factory", "lessons.md")}${cortex.index ? ` (mirrored to ${cortex.index.name})` : ""}`);
     }
     if (sub === "pending") {
       const p = await cortex.pending();
@@ -621,6 +656,14 @@ async function main() {
       return;
     }
     const qs = quotaStatus(ledger, cfg.quotas);
+    if (flags.live) {
+      const live = await readProviderUsage();
+      if (flags.json) return console.log(JSON.stringify({ tfab: qs, provider: live }, null, 2));
+      for (const w of live.windows) {
+        console.log(`${w.pool} · ${w.window} · ${Math.round((w.remaining ?? 0) * 100)}% left · ${w.resetsAt ?? "reset unavailable"} (provider)`);
+      }
+      console.log("TFAB ledger windows below");
+    }
     if (flags.json) return console.log(JSON.stringify(qs, null, 2));
     if (!qs.length) return console.log("No agent runs yet.");
     const t = (iso?: string) => (iso ? new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—");
@@ -934,9 +977,99 @@ async function main() {
     } finally { ledger.close(); }
   }
 
+  if (cmd === "trace-export") {
+    try {
+      if (typeof flags.run !== "string") throw new Error("usage: tfab trace-export --run ID");
+      const { exportLangfuse } = await import("./telemetry");
+      console.log("Exported " + await exportLangfuse(ledger.events(flags.run), cfg.airgapped) + " harness spans");
+      return;
+    } finally { ledger.close(); }
+  }
+
+  if (cmd === "brain") {
+    const { projectBrain } = await import("./brain");
+    try {
+      const b = projectBrain(ledger, cfg);
+      if (flags.json) return console.log(JSON.stringify(b, null, 2));
+      console.log(C.bold(`Factory Brain · ${b.totalObservations} observation(s) · ${b.totalFairDuels} fair duel(s) · ${b.totalDuels - b.totalFairDuels} escalation rescue(s)`));
+      if (!b.profiles.length) return console.log(C.dim("  no observations yet — run `tfab drive` or `tfab eval --arms A,B`"));
+      console.log(C.bold(`${"arm".padEnd(36)} ${"elo".padStart(6)} ${"runs".padStart(4)} ${"cold".padStart(5)} ${"pass".padStart(5)} ${"quant".padStart(6)} ${"Δbase".padStart(6)} ${"fairWLT".padStart(7)} ${"resc".padStart(4)} ${"act$".padStart(6)}  failures`));
+      for (const p of b.profiles) {
+        const fm = Object.entries(p.failureModes).sort((x, y) => y[1] - x[1]).slice(0, 3).map(([k, v]) => `${k}:${v}`).join(", ") || "—";
+        const wlt = `${p.duelWins}-${p.duelLosses}-${p.duelTies}`;
+        const deltaStr = `${p.avgQuantDelta >= 0 ? "+" : ""}${p.avgQuantDelta.toFixed(1)}`;
+        const coldStr = p.coldRuns > 0 ? `${Math.round(p.coldPassRate * 100)}%` : "—";
+        console.log(`${p.arm.padEnd(36)} ${p.elo.toFixed(0).padStart(6)} ${String(p.runs).padStart(4)} ${coldStr.padStart(5)} ${(Math.round(p.passRate * 100) + "%").padStart(5)} ${p.avgQuantScore.toFixed(1).padStart(6)} ${deltaStr.padStart(6)} ${wlt.padStart(7)} ${String(p.rescues).padStart(4)} ${("$" + p.avgActualCostUsd.toFixed(2)).padStart(6)}  ${C.dim(fm)}`);
+      }
+      const cats = Object.entries(b.categoryBaselines).sort(([a], [c]) => a.localeCompare(c));
+      if (cats.length) {
+        console.log(C.dim(`  stratum baselines: ${cats.map(([k, v]) => `${k}=${v.toFixed(1)}`).join(" · ")}`));
+      }
+      return;
+    } finally { ledger.close(); }
+  }
+
+  if (cmd === "duel") {
+    const { runDuel } = await import("./brain");
+    const arms = typeof flags.arms === "string" ? flags.arms.split(",").map((s) => s.trim()).filter(Boolean) : [];
+    const goal = typeof flags.goal === "string" ? flags.goal : pos.slice(1).join(" ").trim();
+    const testCmd = typeof flags.test === "string" ? flags.test : "";
+    if (arms.length < 2 || !goal || !testCmd) {
+      ledger.close();
+      console.error('usage: tfab duel --arms armA,armB --goal "<goal>" --test "<cmd>" [--repo .] [--judge armC] [--max-lines 200]');
+      process.exit(2);
+    }
+    try {
+      const rec = await runDuel(ledger, cfg, {
+        repo: resolve(typeof flags.repo === "string" ? flags.repo : "."),
+        taskId: typeof flags.id === "string" ? flags.id : `manual-${Date.now().toString(36)}`,
+        category: typeof flags.category === "string" ? flags.category : "duel/manual",
+        goal,
+        prompt: typeof flags.prompt === "string" ? flags.prompt : `Goal: ${goal}\nMake \`${testCmd}\` pass with minimal, clean changes.`,
+        testCmd,
+        maxLines: typeof flags["max-lines"] === "string" ? Number(flags["max-lines"]) : 200,
+        armA: arms[0]!,
+        armB: arms[1]!,
+        judgeArm: typeof flags.judge === "string" ? flags.judge : undefined,
+        alwaysJudge: !!flags["always-judge"],
+      });
+      if (flags.json) return console.log(JSON.stringify(rec, null, 2));
+      console.log(`${C.bold(`duel ${rec.id}`)} · winner: ${C.bold(rec.winner === "A" ? rec.armA : rec.winner === "B" ? rec.armB : "tie")} (confidence ${Math.round(rec.confidence * 100)}%)`);
+      console.log(`  A ${rec.armA.padEnd(34)} gate=${rec.metricsA.gatePassed ? "PASS" : "FAIL"} quant=${rec.quantScoreA.toFixed(1)} final=${rec.finalScoreA.toFixed(1)} lines=${rec.metricsA.lines ?? 0} $${rec.metricsA.actualCostUsd.toFixed(2)}`);
+      console.log(`  B ${rec.armB.padEnd(34)} gate=${rec.metricsB.gatePassed ? "PASS" : "FAIL"} quant=${rec.quantScoreB.toFixed(1)} final=${rec.finalScoreB.toFixed(1)} lines=${rec.metricsB.lines ?? 0} $${rec.metricsB.actualCostUsd.toFixed(2)}`);
+      if (rec.judge) console.log(C.dim(`  judge (${rec.judge.judgeArm}): ${rec.judge.rationale}`));
+      return;
+    } finally { ledger.close(); process.exit(process.exitCode ?? 0); }
+  }
+
+  if (cmd === "eval") {
+    const { runSyntheticEval } = await import("./brain");
+    const arms = typeof flags.arms === "string" ? flags.arms.split(",").map((s) => s.trim()).filter(Boolean) : [];
+    if (arms.length < 2) {
+      ledger.close();
+      console.error("usage: tfab eval --arms armA,armB[,armC,...] [--judge armJ] [--json]");
+      process.exit(2);
+    }
+    try {
+      const out = await runSyntheticEval(ledger, cfg, {
+        arms,
+        judgeArm: typeof flags.judge === "string" ? flags.judge : undefined,
+      });
+      if (flags.json) return console.log(JSON.stringify(out, null, 2));
+      console.log(C.bold(`Synthetic calibration complete · ${out.duels.length} duel(s)`));
+      for (const d of out.duels) {
+        const w = d.winner === "A" ? d.armA : d.winner === "B" ? d.armB : "tie";
+        console.log(`  ${d.taskId.padEnd(24)} ${d.armA} (${d.finalScoreA.toFixed(1)}) vs ${d.armB} (${d.finalScoreB.toFixed(1)}) → ${C.bold(w)}`);
+      }
+      return;
+    } finally { ledger.close(); process.exit(process.exitCode ?? 0); }
+  }
+
   if (cmd === "drive") {
     const { driveFactory } = await import("./slice-driver");
     const repo = resolve(typeof flags.repo === "string" ? flags.repo : ".");
+    const liveUsage = await readProviderUsage();
+    if (liveUsage.windows.length) ledger.append("quota", "quota.provider_usage", liveUsage);
     const maxJobsRaw = typeof flags["max-jobs"] === "string" ? Number(flags["max-jobs"]) : 1;
     const maxJobs = Number.isFinite(maxJobsRaw) && maxJobsRaw >= 1 ? Math.floor(maxJobsRaw) : 1;
     const stopNarration = flags.json ? () => {} : ledger.subscribe((e) => {
@@ -979,7 +1112,7 @@ async function main() {
       }
       if (results.some((r) => r.status === "needs-human")) process.exitCode = 1;
       return;
-    } finally { stopNarration(); ledger.close(); }
+    } finally { stopNarration(); ledger.close(); process.exit(process.exitCode ?? 0); }
   }
 
   if (cmd === "autopilot" || cmd === "next") {

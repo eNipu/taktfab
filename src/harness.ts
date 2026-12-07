@@ -12,6 +12,7 @@
 //   scripted:<name>   deterministic functions, for tests and demos
 // Any harness takes a model as `harness@model`.
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ACP_AGENTS, AcpHarness } from "./acp";
 import { sh, sha256, tail } from "./proc";
@@ -37,6 +38,7 @@ export interface HarnessResult {
   costUsd: number;
   tokensIn?: number;
   tokensOut?: number;
+  tokensCached?: number;
   destination: string;
   ms: number;
   /** The model the agent says it used, when it was not pinned. */
@@ -59,7 +61,23 @@ export interface Harness {
   run(task: HarnessTask): Promise<HarnessResult>;
 }
 
-const VENDOR: Record<string, string> = { "claude-code": "anthropic", "claude-acp": "anthropic", codex: "openai", "codex-acp": "openai", "gemini-cli": "google" };
+const VENDOR: Record<string, string> = { droid: "anthropic", "claude-code": "anthropic", "claude-acp": "anthropic", codex: "openai", "codex-acp": "openai", "gemini-cli": "google", "agy-acp": "google", vibe: "mistral", "vibe-acp": "mistral", "vibe-api-acp": "mistral" };
+
+const EFFORT_LEVELS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+
+/** Split optional `:effort` suffix (e.g. `gpt-6.2-sol:medium` → `{ model: "gpt-6.2-sol", effort: "medium" }`).
+ *  Non-effort tags like Ollama's `qwen3-coder:30b` are left intact. */
+export function splitModelEffort(spec?: string): { model?: string; effort?: string } {
+  if (!spec) return { model: undefined, effort: undefined };
+  const idx = spec.lastIndexOf(":");
+  if (idx > 0) {
+    const suffix = spec.slice(idx + 1).toLowerCase();
+    if (EFFORT_LEVELS.has(suffix)) {
+      return { model: spec.slice(0, idx) || undefined, effort: suffix };
+    }
+  }
+  return { model: spec, effort: undefined };
+}
 
 export function stripApiPrefix(model?: string): { model?: string; apiKeyMode: boolean } {
   if (!model) return { model: undefined, apiKeyMode: false };
@@ -144,7 +162,9 @@ class ClaudeCode implements Harness {
     const args = ["claude", "-p", t.prompt, "--output-format", "json", "--permission-mode", "acceptEdits", "--strict-mcp-config",
       "--allowedTools", `Read,Edit,Write,Glob,Grep${t.context ? `,${CONTEXT_TOOL}` : ""}`];
     if (t.context) args.push("--mcp-config", JSON.stringify({ mcpServers: { taktfab: { type: "stdio", ...t.context } } }));
-    if (this.model) args.push("--model", this.model);
+    const { model, effort } = splitModelEffort(this.model);
+    if (model) args.push("--model", model);
+    if (effort) args.push("--effort", effort);
     const r = await sh(t.wrap ? t.wrap(args) : args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
     let j: any = {};
     try { j = JSON.parse(r.stdout); } catch { /* non-JSON output */ }
@@ -154,7 +174,48 @@ class ClaudeCode implements Harness {
       summary: ok ? tail(String(j.result ?? r.stdout), 1500) : failureSummary("claude", "claude /login", `${j.result ?? ""}\n${r.stdout}\n${r.stderr}`, r.code),
       costUsd: Number(j.total_cost_usd ?? 0),
       tokensIn: j.usage?.input_tokens, tokensOut: j.usage?.output_tokens,
+      tokensCached: j.usage?.cache_read_input_tokens,
       destination: "Anthropic (via Claude Code, own login)", ms: r.ms,
+    };
+  }
+}
+
+function jsonEvents(raw: string): any[] {
+  return raw.split("\n").flatMap((line) => {
+    try { return [JSON.parse(line)]; } catch { return []; }
+  }).filter((event) => event && typeof event === "object");
+}
+
+class Droid implements Harness {
+  id = "droid";
+  family: string;
+  constructor(public model?: string) { this.family = familyOf(this.id, model); }
+  available() { return has("droid"); }
+  async run(t: HarnessTask): Promise<HarnessResult> {
+    const args = ["droid", "exec", "--output-format", "stream-json", "--auto", "low", "--enabled-tools", "Read,Glob,Grep,LS,Create,Edit"];
+    const { model, effort } = splitModelEffort(this.model);
+    if (model) args.push("--model", model);
+    if (effort) args.push("--reasoning-effort", effort);
+    args.push("--", t.prompt);
+    const r = await sh(t.wrap ? t.wrap(args) : args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
+    const events = jsonEvents(r.stdout);
+    const completion = events.findLast((event) => event.type === "completion" || event.type === "result");
+    const usage = completion?.usage;
+    const ok = r.code === 0 && !!completion && !completion.is_error && completion.subtype !== "failure";
+    const answer = completion?.finalText ?? completion?.result ?? completion?.text;
+    const error = events.findLast((event) => event.type === "error");
+    return {
+      ok,
+      summary: ok ? tail(typeof answer === "string" ? answer : "[Droid completed]", 1500)
+        : failureSummary("droid", "droid", [error?.message, error?.error?.message, r.stderr, answer, r.stdout].filter(Boolean).join("\n"), r.code || 1),
+      costUsd: 0,
+      model: events.find((event) => event.type === "system")?.model,
+      // Factory separates ordinary input, cache writes, and cache reads.
+      tokensIn: usage ? usage.input_tokens + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) : undefined,
+      tokensOut: usage?.output_tokens,
+      tokensCached: usage?.cache_read_input_tokens,
+      destination: "Factory (via Droid CLI)",
+      ms: r.ms,
     };
   }
 }
@@ -167,12 +228,27 @@ class Codex implements Harness {
   async run(t: HarnessTask): Promise<HarnessResult> {
     let iso: string[];
     try { iso = await codexIsolation(); } catch (e: any) { return { ok: false, summary: String(e.message), costUsd: 0, destination: "nowhere (not started)", ms: 0 }; }
-    const args = ["codex", "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", ...iso, ...codexContext(t.context)];
-    if (this.model) args.push("--model", this.model);
+    const args = ["codex", "exec", "--json", "--sandbox", "workspace-write", "--skip-git-repo-check", ...iso, ...codexContext(t.context)];
+    const { model, effort } = splitModelEffort(this.model);
+    if (model) args.push("--model", model);
+    if (effort) args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
     args.push(t.prompt);
     const r = await sh(t.wrap ? t.wrap(args) : args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
-    const ok = r.code === 0;
-    return { ok, summary: ok ? tail(r.stdout || r.stderr, 1500) : failureSummary("codex", "codex login", `${r.stdout}\n${r.stderr}`, r.code), costUsd: 0, destination: "OpenAI (via Codex CLI, own login)", ms: r.ms };
+    const events = jsonEvents(r.stdout);
+    const usage = events.findLast((event) => event.type === "turn.completed")?.usage;
+    const message = events.findLast((event) => event.type === "item.completed" && event.item?.type === "agent_message")?.item.text;
+    const error = events.findLast((event) => event.type === "turn.failed")?.error?.message;
+    const ok = r.code === 0 && !error;
+    return {
+      ok,
+      summary: ok ? tail(message ?? r.stdout, 1500) : failureSummary("codex", "codex login", error ?? `${r.stderr}\n${r.stdout}`, r.code || 1),
+      costUsd: 0,
+      tokensIn: usage?.input_tokens,
+      tokensOut: usage?.output_tokens,
+      tokensCached: usage?.cached_input_tokens,
+      destination: "OpenAI (via Codex CLI, own login)",
+      ms: r.ms,
+    };
   }
 }
 
@@ -203,8 +279,82 @@ class OpenCode implements Harness {
     args.push(t.prompt);
     const r = await sh(t.wrap ? t.wrap(args) : args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
     const local = /^ollama\/|^lmstudio\//.test(this.model ?? "");
-    const ok = r.code === 0;
-    return { ok, summary: ok ? tail(r.stdout || r.stderr, 1500) : failureSummary("opencode", "opencode auth login", `${r.stdout}\n${r.stderr}`, r.code), costUsd: 0, destination: local ? "local model (this machine)" : "provider via OpenCode", ms: r.ms };
+    const combined = `${r.stdout}\n${r.stderr}`.trim();
+    // OpenCode v2 can exit 0 while printing `Error: Free usage limit reached...` or provider errors.
+    const printedError = /^\s*Error:\s+.+/m.test(combined);
+    const ok = r.code === 0 && !printedError;
+    return {
+      ok,
+      summary: ok ? tail(r.stdout || r.stderr, 1500) : failureSummary("opencode", "opencode auth login", combined, r.code || 1),
+      costUsd: 0,
+      destination: local ? "local model (this machine)" : /^opencode-go\//.test(this.model ?? "") ? "OpenCode Go (subscription)" : /-free$/i.test(this.model ?? "") ? "OpenCode (free tier)" : "provider via OpenCode",
+      ms: r.ms,
+    };
+  }
+}
+
+class Vibe implements Harness {
+  id = "vibe";
+  family: string;
+  constructor(public model?: string) {
+    this.family = familyOf("vibe", model);
+  }
+  available() { return has("vibe"); }
+  async run(t: HarnessTask): Promise<HarnessResult> {
+    const { model, effort } = splitModelEffort(this.model);
+    const args = ["vibe", "-p", t.prompt, "--approval-policy", "accept-edits", "--output", "text"];
+    if (model) args.push("--model", model);
+    if (effort) args.push("--thinking", effort);
+    const r = await sh(t.wrap ? t.wrap(args) : args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
+    const combined = `${r.stdout}\n${r.stderr}`.trim();
+    const ok = r.code === 0 && !/^\s*(Error|Traceback):/m.test(combined);
+    return {
+      ok,
+      summary: ok ? tail(r.stdout || r.stderr, 1500) : failureSummary("vibe", "vibe --setup", combined, r.code || 1),
+      costUsd: 0,
+      destination: /-free$/i.test(model ?? "") ? "Mistral Vibe (free tier)" : "Mistral (via Vibe CLI, own API/account)",
+      ms: r.ms,
+      model: model ?? this.model,
+    };
+  }
+}
+
+class Pi implements Harness {
+  id = "pi";
+  family: string;
+  constructor(public model?: string) { this.family = familyOf(this.id, model); }
+
+  private managedBin = join(homedir(), ".pi", "agent", "bin", "pi");
+
+  async available() { return existsSync(this.managedBin) || await has("pi"); }
+
+  async run(t: HarnessTask): Promise<HarnessResult> {
+    const bin = !t.wrap && existsSync(this.managedBin) ? this.managedBin : "pi";
+    const args = [bin, "--no-session", "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates",
+      "--no-approve", "--tools", "read,grep,find,ls,edit,write", "--mode", "json", "--print"];
+    if (this.model) args.push("--model", this.model);
+    args.push("--", t.prompt);
+    const r = await sh(t.wrap ? t.wrap(args) : args, { cwd: t.workdir, timeoutMs: t.timeoutMs });
+    const messages = jsonEvents(r.stdout)
+      .filter((e) => e.type === "message_end" && e.message?.role === "assistant")
+      .map((e) => e.message);
+    const last = messages.at(-1);
+    const ok = r.code === 0 && last?.stopReason === "stop";
+    const summary = last?.content?.filter((part: { type: string }) => part.type === "text")
+      .map((part: { text: string }) => part.text).join("\n");
+    const usage = messages.flatMap((message) => message.usage ? [message.usage] : []);
+    return {
+      ok,
+      summary: ok ? tail(summary || "(no message)", 1500)
+        : failureSummary("pi", "pi auth login", last?.errorMessage || r.stderr || "Pi did not complete the prompt", r.code || 1),
+      costUsd: usage.reduce((sum, u) => sum + (u.cost?.total ?? 0), 0),
+      tokensIn: usage.length ? usage.reduce((sum, u) => sum + u.input + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0), 0) : undefined,
+      tokensOut: usage.length ? usage.reduce((sum, u) => sum + u.output, 0) : undefined,
+      tokensCached: usage.length ? usage.reduce((sum, u) => sum + (u.cacheRead ?? 0), 0) : undefined,
+      model: last?.model,
+      destination: last?.provider ? `${last.provider} (via Pi CLI)` : "Configured model provider (via Pi CLI)",
+      ms: r.ms,
+    };
   }
 }
 
@@ -337,9 +487,12 @@ export function makeHarness(spec: string, model?: string, authMode?: "subscripti
     return h;
   }
   if (spec === "claude-code") return attach(new ClaudeCode(cleanModel));
+  if (spec === "droid") return attach(new Droid(cleanModel));
   if (spec === "codex") return attach(new Codex(cleanModel));
+  if (spec === "vibe") return attach(new Vibe(cleanModel));
+  if (spec === "pi") return attach(new Pi(cleanModel));
   if (ACP_AGENTS[spec]) return attach(new AcpHarness(ACP_AGENTS[spec], cleanModel));
   if (spec === "opencode" || spec.startsWith("opencode:")) return attach(new OpenCode(cleanModel ?? stripApiPrefix(spec.split(":").slice(1).join(":") || undefined).model));
   if (spec === "native" || spec.startsWith("native:")) return attach(new Native(cleanModel ?? stripApiPrefix(spec.split(":").slice(1).join(":") || undefined).model));
-  throw new Error(`unknown harness "${spec}" (supported: claude-code, claude-acp, codex, codex-acp, gemini-cli, opencode[:model], native:<model>, scripted:<name>)`);
+  throw new Error(`unknown harness "${spec}" (supported: droid, claude-code, codex, vibe, pi, opencode[:model], native:<model>, scripted:<name>, ${Object.keys(ACP_AGENTS).join(", ")})`);
 }

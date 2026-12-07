@@ -165,7 +165,7 @@ caps:   per-run $, per-day $, per-subscription window, wall-clock
 
 ## 8. Tools: use vs. inspire
 
-- **Use:** tree-sitter · ast-grep · ripgrep · Serena (LSP-based semantic code tools over MCP) · SCIP indexers · `git sparse-checkout` · Nx / Turborepo / Bazel / moon graph APIs · `CODEOWNERS` parsers.
+- **Use:** tree-sitter · ast-grep · ripgrep · Serena (LSP-based semantic code tools over MCP) · SCIP indexers · `git sparse-checkout` · Nx / Turborepo / Bazel / moon graph APIs · `CODEOWNERS` parsers · optional local System-1 routers (e.g., `laya-serve` for <40ms complexity/risk triage).
 - **Inspire:**
   - Aider repo map (graph-ranked context)
   - Sourcegraph / Cody (code graph retrieval)
@@ -173,3 +173,20 @@ caps:   per-run $, per-day $, per-subscription window, wall-clock
   - The AGENTS.md spec
   - RouteLLM-style cascades
   - Research on long-context degradation
+
+---
+
+## 9. Implemented Factory Brain & Bias-Free Evaluation Arena (Dec 2026)
+
+The live implementation in [src/brain.ts](../src/brain.ts) extends the ledger feedback loop with:
+- **Deterministic quantitative scoring (`scoreQuantitative`, 0–100)** across gate pass/fail, first-shot pass, line-cap discipline, tokens, actual vs. API-equivalent cost, latency, and structured failure modes.
+- **2-pass swapped blind 3rd-family AI judging (`judgeDuel`)** combining **60% deterministic telemetry + 40% anonymized AI rubric** (`correctness`, `edgeCases`, `maintainability`, `scopeDiscipline`) for head-to-head duels (`tfab duel` / `tfab eval`).
+- **Four anti-bias guarantees**: strict same-stratum routing (`slice/T0`, `slice/T1`, `slice/T2` never cross-contaminate), difficulty-adjusted `Δbase`, fair Elo updated only from identical-starting-state duels (separate from warm-start escalation `rescues`), and Bayesian small-sample shrinkage.
+
+See [docs/architecture.md](architecture.md) for the full plain-English architecture walkthrough and Mermaid flowcharts.
+
+### Selective judging and trace export
+
+Ordinary slice routing learns from recorded builder outcomes and gates. For a requested duel, the default policy calls the blind judge when both patches pass, differ, and score within five points on the 100-point scale. This margin is a heuristic. An explicit `--judge ARM` requests review of both passing patches. For manual duels, `--always-judge` also reviews failures.
+
+To send one run to Langfuse, set `LANGFUSE_BASE_URL`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_SECRET_KEY` in the shell and run `tfab trace-export --run ID`. The exporter sends role, model, timing, outcome and token counts. Run and span identifiers are deterministic across retries. Air-gapped factories disable export.

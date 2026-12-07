@@ -3,10 +3,11 @@ import { chmodSync, existsSync, readFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { ACP_AGENTS, AcpHarness, insideBay } from "../src/acp";
 import { Foreman } from "../src/foreman";
-import { codexIsolation, familyOf, makeHarness, Scripted } from "../src/harness";
+import { codexIsolation, familyOf, makeHarness, Scripted, splitModelEffort } from "../src/harness";
 import { Ledger } from "../src/ledger";
 import { lintConfig } from "../src/lint";
 import { sh } from "../src/proc";
+import { poolOf } from "../src/quota";
 import { ADD_TEST, demoRepo, testConfig, tmp, write } from "./helpers";
 
 const FAKE = join(import.meta.dir, "fixtures", "fake-acp.ts");
@@ -166,4 +167,36 @@ describe("claude-acp, and models chosen in the session", () => {
     expect(r.ok).toBe(false);
     expect(r.summary).toContain('does not offer the model "opus-99" (it offers: fake-1, fake-2)');
   }, 30_000);
+});
+
+describe("Codex reasoning effort and Antigravity ACP (agy-acp)", () => {
+  test("splitModelEffort parses reasoning effort suffixes while preserving non-effort tags", () => {
+    expect(splitModelEffort("gpt-6.2-sol:medium")).toEqual({ model: "gpt-6.2-sol", effort: "medium" });
+    expect(splitModelEffort("gpt-6.2-sol:xhigh")).toEqual({ model: "gpt-6.2-sol", effort: "xhigh" });
+    expect(splitModelEffort("gpt-6.2-sol")).toEqual({ model: "gpt-6.2-sol", effort: undefined });
+    expect(splitModelEffort("qwen3-coder:30b")).toEqual({ model: "qwen3-coder:30b", effort: undefined });
+    expect(splitModelEffort(undefined)).toEqual({ model: undefined, effort: undefined });
+  });
+
+  test("codex-acp modelArgs emits model and model_reasoning_effort flags", () => {
+    const fn = ACP_AGENTS["codex-acp"]!.modelArgs!;
+    expect(fn("gpt-6.2-sol:medium")).toEqual(["-c", 'model="gpt-6.2-sol"', "-c", 'model_reasoning_effort="medium"']);
+    expect(fn("gpt-6.2-sol")).toEqual(["-c", 'model="gpt-6.2-sol"']);
+  });
+
+  test("agy-acp and vibe-acp register cleanly with model-aware families and distinct quota pools", () => {
+    expect(makeHarness("agy-acp@gemini-4-neon-medium")).toMatchObject({ id: "agy-acp", family: "google", model: "gemini-4-neon-medium" });
+    expect(makeHarness("vibe-acp@mistral-large-4-0:medium")).toMatchObject({ id: "vibe-acp", family: "mistral", model: "mistral-large-4-0:medium" });
+    expect(makeHarness("vibe-acp@zai-glm-5-3-flash-vibe-free")).toMatchObject({ id: "vibe-acp", family: "zhipu" });
+    expect(makeHarness("vibe@mistral-medium-latest")).toMatchObject({ id: "vibe", family: "mistral" });
+    expect(familyOf("agy-acp", "gemini-4-neon-medium")).toBe("google");
+    expect(familyOf("agy-acp", "claude-opus-5-5-medium")).toBe("anthropic");
+    expect(familyOf("codex-acp", "gpt-6.2-sol:medium")).toBe("openai");
+    expect(poolOf("vibe-acp", "mistral-large-4-0:medium")).toEqual({ pool: "mistral-vibe", source: "subscription" });
+    expect(poolOf("vibe-api-acp", "zai-glm-5-4")).toEqual({ pool: "mistral-api", source: "api" });
+    expect(poolOf("vibe-acp", "zai-glm-5-3-flash-vibe-free")).toEqual({ pool: "vibe-free", source: "local" });
+    expect(poolOf("opencode:opencode/deepseek-v4.1-flash-free")).toEqual({ pool: "opencode-free", source: "local" });
+    expect(poolOf("opencode:opencode-go/qwen3.8-max")).toEqual({ pool: "opencode-go", source: "subscription" });
+    expect(poolOf("agy-acp", "gemini-4-neon-medium")).toEqual({ pool: "antigravity", source: "subscription" });
+  });
 });
